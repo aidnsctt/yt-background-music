@@ -18,7 +18,7 @@ from PyObjCTools import AppHelper
 from WebKit import WKWebView, WKWebViewConfiguration, WKWebsiteDataStore
 import Quartz
 
-from library import Library, DEFAULT_SOURCE, normalize_url
+from library import Library, DEFAULT_SOURCE, STREAM_URL, normalize_url
 from playback import Playback, COOKIES_FILE, is_bot_challenge
 from dialogs import text_dialog, manage_dialog, message
 from popover import PlayerPopover
@@ -166,6 +166,9 @@ class LofiPlayer(rumps.App):
         self.position = 0
         self.popover = None
         self._save_pending = False
+        # The YouTube title for the current url only, from its latest metadata
+        # event. Runtime-only: favorites.json stores just the user's name.
+        self._youtube_title = None
         self._dialog_open = False
         self._fallback = False
         self.player = Playback(self._playback_event)
@@ -476,8 +479,9 @@ class LofiPlayer(rumps.App):
             action = "▶  Play"
         self.play_pause_button.title = action
         self._set_item_hidden(self._restart_item, live is not False or busy)
-        self._save_item.set_callback(self._save_current if not self.library.contains(self.source["url"]) else None)
-        self._save_item.title = "Saved to Favorites" if self.library.contains(self.source["url"]) else "Save Current to Favorites…"
+        state = self.favorite_state()
+        self._save_item.set_callback({"unsaved": self._save_current, "saved": self._rename_current}.get(state))
+        self._save_item.title = {"unsaved": "Save Current to Favorites…", "saved": "Rename Favorite…"}.get(state, "Saved to Favorites")
         for url, item in self._favorite_items:
             item.state = int(url == self.source["url"])
         if self.popover:
@@ -494,6 +498,8 @@ class LofiPlayer(rumps.App):
                 return
             if status == "metadata":
                 self.source = details["source"]
+                # Read before the library name below replaces the title.
+                self._youtube_title = self.source.get("youtube_title")
                 for item in self.library.items:
                     if item["url"] == self.source["url"]:
                         self.source["title"] = item["title"]
@@ -522,6 +528,8 @@ class LofiPlayer(rumps.App):
             self._set_item_hidden(item, True)
 
     def _select_source(self, source, save=False):
+        if source["url"] != self.source.get("url"):
+            self._youtube_title = None
         self.source = dict(source)
         self._save_pending = save
         self._play()
@@ -624,6 +632,46 @@ class LofiPlayer(rumps.App):
         if self.source["url"] == source["url"]:
             self.source["title"] = source["title"]
         self._persist_favorite(source)
+
+    def favorite_state(self):
+        """"default" for pinned Lofi Girl, "saved" for a user favorite, else "unsaved"."""
+        url = self.source["url"]
+        if url == STREAM_URL:
+            return "default"
+        return "saved" if self.library.contains(url) else "unsaved"
+
+    def _rename_current(self, _):
+        self._schedule_dialog(self._rename_current_dialog)
+
+    def _rename_current_dialog(self):
+        url = self.source["url"]
+        index = next((i for i, item in enumerate(self.library.items) if item["url"] == url), None)
+        if index is None or url == STREAM_URL:
+            return
+        youtube_title = self._youtube_title
+        description = "Choose your own name for this favorite."
+        if youtube_title:
+            description += " Leave empty to use the YouTube title."
+        result = text_dialog("Rename Favorite", description, self.library.items[index]["title"], button="Rename")
+        if result is None:
+            return
+        title, _ = result
+        if not title:
+            if not youtube_title:
+                message("A name is required", "Choose a name for this favorite.")
+                return
+            title = youtube_title
+        items = [dict(item) for item in self.library.items]
+        items[index]["title"] = title[:200]
+        try:
+            self.library.save(items)
+        except OSError as exc:
+            message("Favorite could not be renamed", str(exc))
+            return
+        if self.source["url"] == url:
+            self.source["title"] = items[index]["title"]
+        self._rebuild_menu()
+        self._refresh_ui()
 
     def _manage_favorites(self, _):
         self._schedule_dialog(self._manage_favorites_dialog)

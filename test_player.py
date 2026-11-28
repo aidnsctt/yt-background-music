@@ -203,6 +203,62 @@ class NativeUITests(unittest.TestCase):
             finally:
                 app.player.close()
 
+    def test_rename_current_favorite(self):
+        from lofi import LofiPlayer
+        saved_url, other_url = "https://www.youtube.com/watch?v=jfKfPfyJRdk", "https://www.youtube.com/watch?v=CFGLoQIhmow"
+        with tempfile.TemporaryDirectory() as directory, patch.object(LofiPlayer, "_setup_media_keys"), patch.object(LofiPlayer, "_make_audio_sessions", return_value=None), patch("lofi.Library", return_value=Library(Path(directory) / "favorites.json")):
+            app = LofiPlayer()
+            path = Path(directory) / "favorites.json"
+            def row_state():
+                app._refresh_ui()
+                row = app.popover.save_row
+                return row.accessibilityLabel(), bool(row.isEnabled()), app._save_item.title, app._save_item.callback
+            def metadata(url, youtube_title):
+                app._playback_event(app.player.generation, "metadata", {"source": {"url": url, "title": "ignored", "youtube_title": youtube_title, "is_live": False}})
+            try:
+                app.library.save([{"url": saved_url, "title": "YouTube name"}])
+                app._rebuild_menu()
+                with patch.object(app, "_update_ui", side_effect=lambda fn: fn()), patch.object(app.player, "play"):
+                    # Lofi Girl keeps the disabled pinned status in both UIs.
+                    self.assertEqual(row_state(), ("Saved to Favorites", False, "Saved to Favorites", None))
+                    app._select_source({"url": other_url, "title": ""})
+                    self.assertEqual(row_state(), ("Save Current to Favorites…", True, "Save Current to Favorites…", app._save_current))
+                    app._select_source(app.library.items[0])
+                    self.assertEqual(row_state(), ("Rename Favorite…", True, "Rename Favorite…", app._rename_current))
+                    metadata(saved_url, "YouTube name")
+
+                    # A rename is saved, and later metadata keeps it.
+                    with patch("lofi.text_dialog", return_value=("My mix", False)) as dialog:
+                        app._rename_current_dialog()
+                    self.assertIn("Leave empty", dialog.call_args.args[1])
+                    self.assertEqual(dialog.call_args.args[2], "YouTube name")
+                    self.assertEqual(json.loads(path.read_text())["favorites"], [{"url": saved_url, "title": "My mix"}])
+                    self.assertEqual(app.source["title"], "My mix")
+                    metadata(saved_url, "YouTube name")
+                    self.assertEqual(app.source["title"], "My mix")
+
+                    # Cancel changes nothing; an empty name restores the YouTube title.
+                    with patch("lofi.text_dialog", return_value=None):
+                        app._rename_current_dialog()
+                    self.assertEqual(app.library.items[0]["title"], "My mix")
+                    with patch("lofi.text_dialog", return_value=("", False)):
+                        app._rename_current_dialog()
+                    self.assertEqual(Library(path).items[0]["title"], "YouTube name")
+                    self.assertEqual(app.source["title"], "YouTube name")
+
+                    # Without a known YouTube title, an empty name is refused.
+                    app._select_source(app.library.items[0] | {"url": other_url})
+                    app._select_source(app.library.items[0])
+                    self.assertIsNone(app._youtube_title)
+                    with patch("lofi.text_dialog", return_value=("", False)) as dialog, patch("lofi.message") as refused:
+                        app._rename_current_dialog()
+                    self.assertNotIn("Leave empty", dialog.call_args.args[1])
+                    refused.assert_called_once()
+                    self.assertEqual(refused.call_args.args[0], "A name is required")
+                    self.assertEqual(Library(path).items[0]["title"], "YouTube name")
+            finally:
+                app.player.close()
+
 
 @unittest.skipUnless(Path(playback.MPV_BIN).exists(), "mpv is required")
 class MpvIntegrationTests(unittest.TestCase):

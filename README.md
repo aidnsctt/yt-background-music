@@ -43,10 +43,18 @@ quits the player.
 - Startup remains silent with Lofi Girl selected. Temporary URLs and playback
   positions are session-only; favorites survive app restarts.
 
-**Saved to Favorites** is a disabled status for a source already in the list;
-it prevents duplicate saves. For an unsaved source that row becomes the
-clickable **Save Current to Favorites…** action. Dialogs return to the popover
-when closed.
+The row below **Play YouTube URL…** changes with the current source. The same
+row appears in the classic menu:
+
+- Unsaved source: **Save Current to Favorites…** saves it and lets you name it.
+- Your own saved favorite: **Rename Favorite…** opens a dialog with the current
+  name. Type a new name to replace the YouTube title. Leave the field empty to
+  go back to the YouTube title. That option appears only after the video's
+  details have loaded in this session. Before then, an empty name is refused.
+- Lofi Girl (pinned default): **Saved to Favorites**, a disabled status. It
+  cannot be renamed.
+
+Dialogs return to the popover when closed.
 
 Favorites are stored at
 `~/Library/Application Support/Lofi Player/favorites.json` using atomic writes.

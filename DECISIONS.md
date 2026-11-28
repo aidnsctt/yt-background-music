@@ -404,3 +404,34 @@ preview favorites were isolated from the user's actual library and discarded.
 The serial suite includes forward/backward seeks while paused using real mpv
 with silent local audio, live-seek rejection, and progress/state regression checks.
 All 15 checks passed in the final serial run.
+
+## 2026-11-28 — Rename the playing favorite from the popover
+**Decision:** When the current source is one of the user's saved favorites, the
+popover row that used to show a disabled "Saved to Favorites" now shows an
+enabled "Rename Favorite…" (SF Symbol `pencil`). The classic rumps menu item
+does the same, so both UIs match. Unsaved sources keep "Save Current to
+Favorites…". Pinned Lofi Girl keeps the disabled "Saved to Favorites" status,
+because it is not stored in `favorites.json` and has no user name.
+**Why:** Manage Favorites → Rename already existed (2026-10-25 "Native favorites
+and temporary YouTube playback"), but it needs a picker and several clicks to
+rename the thing you are listening to. This adds a one-click path for the common
+case. The existing rule stays: on each metadata event the library name replaces
+the YouTube title, so a rename survives replays and recovery.
+**YouTube-title fallback:** An empty name restores the YouTube title. To keep it,
+`playback._resolve` now adds `youtube_title` (the raw yt-dlp title) next to
+`title`, because `title` is already the favorite's name by the time the metadata
+event arrives. The app holds it in `_youtube_title` for the current url only and
+clears it when the url changes. It is runtime-only on purpose: storing it would
+mean a new field in `favorites.json` version 1, and `Library` rejects any other
+version, so a schema change needs a migration and makes older builds refuse the
+file. The cost is small: before the details load in a session, the fallback is
+unknown, so the dialog hides the "Leave empty" hint and an empty name is refused
+with "A name is required", like the other dialogs.
+**Validation:** Serial suite, 16 checks passed, including a new test for the row
+and menu state (saved / unsaved / Lofi Girl), saving a rename, a later metadata
+event keeping the renamed title, empty-name restore, and empty-name refusal.
+The test uses a temporary library, never the user's real file.
+Live: `./restart.sh` started one app instance, which was still the same PID
+after two minutes, with no new lines in `/tmp/lofi-player.log`. The app starts
+silent, so no mpv ran and this was not a playback soak. The real popover was not
+clicked; the row was checked through the rendered popover object in the test.

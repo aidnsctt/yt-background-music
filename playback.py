@@ -164,7 +164,10 @@ class Playback:
             info = json.loads(output)
             if info.get("live_status") == "is_upcoming":
                 raise RuntimeError("This live stream has not started yet.")
+            # youtube_title is kept apart from title: a saved favorite's own name
+            # wins for display, but Rename Favorite can restore the original.
             return dict(source, title=source.get("title") or info.get("title") or "YouTube audio",
+                        youtube_title=(info.get("title") or "").strip()[:200] or None,
                         is_live=bool(info.get("is_live")), duration=info.get("duration"))
         finally:
             self._terminate(proc)

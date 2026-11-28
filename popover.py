@@ -326,9 +326,14 @@ class PlayerPopover:
         self.content.addSubview_(self.volume_label)
         self.divider(216 + shift)
         self.row(self.content, 227 + shift, "Play YouTube URL…", "link", app._paste_url)
-        saved = app.library.contains(app.source["url"])
-        self.row(self.content, 266 + shift, "Saved to Favorites" if saved else "Save Current to Favorites…",
-                 "checkmark" if saved else "star", app._save_current, enabled=not saved)
+        # Pinned Lofi Girl: disabled status. Own favorite: rename. Else: save.
+        text, icon, action = {
+            "default": ("Saved to Favorites", "checkmark", app._save_current),
+            "saved": ("Rename Favorite…", "pencil", app._rename_current),
+            "unsaved": ("Save Current to Favorites…", "star", app._save_current),
+        }[app.favorite_state()]
+        self.save_row = self.row(self.content, 266 + shift, text, icon, action,
+                                 enabled=app.favorite_state() != "default")
         y = 315 + shift
         if app.status == "error":
             error = label(app._error_item.title, NSMakeRect(26, y, 302, 34), 11, True)
