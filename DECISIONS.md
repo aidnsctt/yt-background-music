@@ -431,7 +431,11 @@ with "A name is required", like the other dialogs.
 and menu state (saved / unsaved / Lofi Girl), saving a rename, a later metadata
 event keeping the renamed title, empty-name restore, and empty-name refusal.
 The test uses a temporary library, never the user's real file.
-Live: `./restart.sh` started one app instance, which was still the same PID
-after two minutes, with no new lines in `/tmp/lofi-player.log`. The app starts
-silent, so no mpv ran and this was not a playback soak. The real popover was not
-clicked; the row was checked through the rendered popover object in the test.
+Live: `./restart.sh` started one app instance, which still had the same PID
+after more than three minutes. The new `/tmp/lofi-player.log` had no tracebacks
+and no `mpv exited` lines. During that window the user (not the agent) started
+a favorite and opened the real Rename Favorite dialog twice. The log shows two
+`dialog opened/closed: Rename Favorite` pairs, and `favorites.json` was
+rewritten as a valid version 1 file with the same two entries. The agent did not
+click the popover; its own row check went through the rendered popover object
+in the test.
