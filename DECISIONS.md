@@ -432,7 +432,7 @@ and menu state (saved / unsaved / Lofi Girl), saving a rename, a later metadata
 event keeping the renamed title, empty-name restore, and empty-name refusal.
 The test uses a temporary library, never the user's real file.
 Live: `./restart.sh` started one app instance, which still had the same PID
-after more than three minutes. The new `/tmp/lofi-player.log` had no tracebacks
+after almost three minutes (2:50). The new `/tmp/lofi-player.log` had no tracebacks
 and no `mpv exited` lines. During that window the user (not the agent) started
 a favorite and opened the real Rename Favorite dialog twice. The log shows two
 `dialog opened/closed: Rename Favorite` pairs, and `favorites.json` was
