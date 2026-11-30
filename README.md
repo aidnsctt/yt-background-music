@@ -1,6 +1,7 @@
 # lofi-player
 
-A native macOS menu-bar audio player for YouTube livestreams and recorded mixes.
+A native macOS menu-bar audio player for YouTube livestreams, recorded mixes and
+direct internet radio streams.
 Lofi Girl remains the pinned default; your saved favorites appear directly in
 the menu-bar popover for one-click playback. Uses AppKit and `rumps`, with no Electron or
 browser-based player UI.
@@ -20,10 +21,17 @@ lavender volume slider is separate from the recording's playback-position slider
 Long favorites lists scroll within the popover. The power button at the bottom
 quits the player.
 
-- **Play YouTube URL…** accepts watch URLs, `youtu.be` share links, `/live/VIDEO`
-  links, and explicit channel `/live` URLs. The title loads automatically.
-  Playlist-only and arbitrary non-YouTube URLs are rejected. A video link with
+- **Play URL…** accepts YouTube watch URLs, `youtu.be` share links,
+  `/live/VIDEO` links, and explicit channel `/live` URLs. The title loads
+  automatically. Playlist-only YouTube URLs are rejected. A video link with
   playlist or timestamp parameters plays just that video, from the beginning.
+- **Play URL…** also accepts a direct radio stream address, for example
+  `https://icepool.silvacast.com/GAYFM.mp3`. This must be the audio stream
+  itself, not the station's web page. Before playback the app reads only the
+  stream's response headers. It rejects web pages (`text/html`), playlist files
+  (`.m3u`, `.pls`), finite files, and addresses with a user name or password.
+  The station's `icy-name` becomes the title; without one, the host name is
+  used. Radio links go straight to mpv and never to `yt-dlp`.
 - Check **Save to favorites** in the dialog to save after the link resolves,
   or leave it unchecked for temporary playback. **Save Current to Favorites…**
   lets you save and name a temporary mix later.
@@ -40,17 +48,24 @@ quits the player.
 - Live streams retain **Stop / Play**, deep buffering, and reconnect behavior.
   Only the pinned default can fall back to Lofi Girl's channel `/live` URL; the
   menu indicates when this happens. Custom links always retry the selected URL.
+- Radio streams are live too (**Stop / Play**, no seeking, same stall detection
+  and automatic restarts). They do not use the deep YouTube buffer. mpv asks for
+  a 30-second cache, but the real cushion is whatever the station sends on
+  connect: about 12 seconds for GAY FM. `demuxer-cache-duration` near 12 is
+  normal for radio.
 - Startup remains silent with Lofi Girl selected. Temporary URLs and playback
   positions are session-only; favorites survive app restarts.
 
-The row below **Play YouTube URL…** changes with the current source. The same
+The row below **Play URL…** changes with the current source. The same
 row appears in the classic menu:
 
 - Unsaved source: **Save Current to Favorites…** saves it and lets you name it.
 - Your own saved favorite: **Rename Favorite…** opens a dialog with the current
-  name. Type a new name to replace the YouTube title. Leave the field empty to
-  go back to the YouTube title. That option appears only after the video's
-  details have loaded in this session. Before then, an empty name is refused.
+  name. Type a new name to replace the original title. Leave the field empty to
+  go back to the original title (the YouTube title, or the station's
+  `icy-name`). That option appears only after the source's details have loaded
+  in this session. Before then, or for a station without `icy-name`, an empty
+  name is refused.
 - Lofi Girl (pinned default): **Saved to Favorites**, a disabled status. It
   cannot be renamed.
 
@@ -61,6 +76,12 @@ Favorites are stored at
 If this file is unreadable or has an unsupported format, the app preserves it
 and disables library writes rather than overwriting it. Copy it somewhere safe
 before repairing it or moving it aside to start a new library.
+
+**Rolling back to an older build:** builds before 2026-11-30 accept only
+YouTube URLs. If `favorites.json` holds a radio entry, an older build cannot
+read the file and hides **all** favorites (it does not overwrite the file).
+Before you roll back, restore a backup without radio entries (for example
+`favorites.json.bak-20261130`) or remove the radio entries by hand.
 
 ## Requirements
 
@@ -132,6 +153,8 @@ If the socket file does not exist, mpv is not running.
 | Default radio plays city noise, sleep or synthwave instead of study music | `STREAM_URL` in `library.py` pins one video id. If that id fails, the final retry uses `@LofiGirl/live`, which may select a different stream. The menu says "Channel fallback". | Open the desired livestream and paste its URL, or update `STREAM_URL` in `library.py`. |
 | Nothing plays, and the menu shows "Solve YouTube challenge…" | YouTube is asking for a bot check on this IP. | Click that menu item. It opens a web view; sign in or pass the check, then close the window. The cookies it exports are the only cookies the app uses. |
 | A pasted link will not play | The video may be private, removed, restricted, upcoming, or extraction may have timed out. | Check the menu error and `/tmp/lofi-player.log`; use Retry or choose another URL. The player will not substitute a different source. |
+| Radio station is silent or will not start | The station is offline, you pasted the station's web page instead of its stream, the link is a playlist file (`.m3u`/`.pls`), or the stream type is not audio. The menu error says which one. | Open the stream URL in a browser: a working stream plays audio or downloads, a web page shows a page. Use the direct stream address (often ending in `.mp3` or `.aac`, or found inside the `.m3u`/`.pls` file). Check `/tmp/lofi-player.log` for `Radio stream ok` or `Playback failed` and `mpv exited` lines. |
+| Radio favorite restarts every few minutes | The station closes the connection (server restart, listener limit), mpv exits, and the app reconnects. | Look for `mpv exited` lines in `/tmp/lofi-player.log`. If they repeat often, the station is unstable; try its other stream address (another bitrate or mirror). |
 | Favorites cannot be loaded or saved | The local favorites file is malformed, unsupported, or not writable. | Follow the dialog's path, preserve a backup, and repair the file or permissions. Playback and the pinned default remain available. |
 
 For the full reasoning behind each of these settings, read `DECISIONS.md`.
@@ -145,8 +168,10 @@ For the full reasoning behind each of these settings, read `DECISIONS.md`.
 The standard-library test runner is single-process. The suite covers URL
 normalization, atomic persistence, stale-source cancellation, retry position,
 pause and EOF handling, and native menu/dialog construction. Its mpv integration
-test uses a short local WAV and a null audio output; it does not access YouTube
-or modify your real favorites. YouTube playback still requires a live soak.
+tests use a short local WAV, a local paced radio-like HTTP stream, and a null
+audio output. The radio header-probe tests run against a local test server. The
+suite does not access YouTube or real stations, and it does not modify your real
+favorites. YouTube and radio playback still require a live soak.
 
 ## Testing stream changes
 

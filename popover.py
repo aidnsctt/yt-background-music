@@ -325,7 +325,7 @@ class PlayerPopover:
         self.volume_label.setAlignment_(NSTextAlignmentRight)
         self.content.addSubview_(self.volume_label)
         self.divider(216 + shift)
-        self.row(self.content, 227 + shift, "Play YouTube URL…", "link", app._paste_url)
+        self.row(self.content, 227 + shift, "Play URL…", "link", app._paste_url)
         # Pinned Lofi Girl: disabled status. Own favorite: rename. Else: save.
         text, icon, action = {
             "default": ("Saved to Favorites", "checkmark", app._save_current),

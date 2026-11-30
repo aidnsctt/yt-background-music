@@ -9,8 +9,92 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from library import DEFAULT_SOURCE, Library, STREAM_URL, normalize_url
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import struct
+
+from library import DEFAULT_SOURCE, Library, STREAM_URL, is_radio, normalize_url
 import playback
+
+
+class StationHandler(BaseHTTPRequestHandler):
+    """A fake radio server. /wav streams paced silent PCM, like a live station."""
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, headers, body=b""):
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            if body:
+                self.wfile.write(body)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        icy = {"Content-Type": "audio/mpeg", "icy-name": "  Test FM - Pure Dance!  ", "icy-br": "128"}
+        if path == "/icy":
+            self._send(200, icy, b"\xff\xfb" * 64)
+        elif path == "/noname":
+            self._send(200, {"Content-Type": "audio/mpeg"}, b"\xff\xfb" * 64)
+        elif path == "/blankname":
+            self._send(200, dict(icy, **{"icy-name": "   "}), b"\xff\xfb" * 64)
+        elif path == "/html":
+            self._send(200, {"Content-Type": "text/html; charset=UTF-8", "Content-Length": "13"}, b"<html></html>")
+        elif path == "/file":
+            self._send(200, {"Content-Type": "audio/mpeg", "Content-Length": "128"}, b"\0" * 128)
+        elif path == "/list":
+            self._send(200, {"Content-Type": "audio/x-mpegurl"}, b"http://x.test/a.mp3\n")
+        elif path == "/video":
+            self._send(200, {"Content-Type": "video/mp4"})
+        elif path == "/missing":
+            self._send(404, {"Content-Type": "text/plain", "Content-Length": "0"})
+        elif path == "/redirect":
+            self._send(302, {"Location": "/icy", "Content-Length": "0"})
+        elif path == "/redirect-userinfo":
+            self._send(302, {"Location": f"http://user@127.0.0.1:{self.server.server_port}/icy", "Content-Length": "0"})
+        elif path == "/redirect-file":
+            self._send(302, {"Location": "file:///etc/passwd", "Content-Length": "0"})
+        elif path == "/loop":
+            self._send(302, {"Location": "/loop", "Content-Length": "0"})
+        elif path == "/slow":
+            time.sleep(6)
+            self._send(200, icy)
+        elif path == "/wav":
+            # 8 kHz mono 16-bit, open-ended size, sent at real-time pace.
+            header = (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt " +
+                      struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16) + b"data" + struct.pack("<I", 0xFFFFFFFF))
+            self._send(200, {"Content-Type": "audio/wav", "icy-name": "Paced WAV"})
+            try:
+                self.wfile.write(header + b"\0\0" * 8000)
+                while not self.server.stopping.is_set():
+                    self.wfile.write(b"\0\0" * 800)
+                    self.wfile.flush()
+                    time.sleep(.1)
+            except OSError:
+                pass
+        else:
+            self._send(404, {"Content-Length": "0"})
+
+
+class Station:
+    def __enter__(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), StationHandler)
+        self.server.daemon_threads = True
+        self.server.stopping = threading.Event()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def url(self, path):
+        return f"http://127.0.0.1:{self.server.server_port}{path}"
+
+    def __exit__(self, *exc):
+        self.server.stopping.set()
+        self.server.shutdown()
+        self.server.server_close()
 
 
 class LibraryTests(unittest.TestCase):
@@ -20,11 +104,50 @@ class LibraryTests(unittest.TestCase):
             self.assertEqual(normalize_url(url), STREAM_URL)
 
     def test_rejects_nonvideo_and_untrusted_urls(self):
-        for url in ("file:///tmp/video", "https://youtube.com.evil.test/watch?v=rFZHOHl-L8A",
-                    "https://evil.test@youtube.com/watch?v=rFZHOHl-L8A", "https://youtube.com/playlist?list=abc",
-                    "https://youtube.com/@LofiGirl", "--script=evil", "https://youtu.be/nope"):
+        for url in ("file:///tmp/video", "https://evil.test@youtube.com/watch?v=rFZHOHl-L8A",
+                    "https://youtube.com/playlist?list=abc", "https://youtube.com/@LofiGirl",
+                    "--script=evil", "https://youtu.be/nope",
+                    # Userinfo of any kind, even empty, no host, bad ports.
+                    "https://@icepool.silvacast.com/GAYFM.mp3", "https://:@icepool.silvacast.com/GAYFM.mp3",
+                    "https://user:pw@icepool.silvacast.com/GAYFM.mp3", "http:///GAYFM.mp3", "https://",
+                    "https://icepool.silvacast.com:99999/GAYFM.mp3", "https://icepool.silvacast.com:abc/x",
+                    "https://bad_host!.test/x", "ftp://icepool.silvacast.com/GAYFM.mp3",
+                    "https://radio.test/a stream.mp3",
+                    # Malformed YouTube hosts are rejected, never treated as radio.
+                    "https://music.youtube.com/watch?v=rFZHOHl-L8A", "https://www.youtube.com:8443/watch?v=rFZHOHl-L8A",
+                    "https://www.youtube-nocookie.com/embed/rFZHOHl-L8A", "https://youtube.com/watch?v=short"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 normalize_url(url)
+            self.assertFalse(is_radio(url) and "youtu" in url, url)
+
+    def test_radio_stream_urls_are_accepted_unchanged(self):
+        url = "https://icepool.silvacast.com/GAYFM.mp3"
+        self.assertEqual(normalize_url("  " + url + "  "), url)
+        self.assertTrue(is_radio(url))
+        self.assertEqual(normalize_url("HTTP://Radio.Example.test:8000/live?sid=1&x=Y#frag"),
+                         "http://radio.example.test:8000/live?sid=1&x=Y")
+        # A look-alike host is just another radio host: it never reaches yt-dlp.
+        self.assertTrue(is_radio(normalize_url("https://youtube.com.evil.test/watch?v=rFZHOHl-L8A")))
+        self.assertTrue(is_radio("http://127.0.0.1:8000/stream"))
+        for url in (STREAM_URL, playback.FALLBACK_STREAM_URL, "https://youtu.be/rFZHOHl-L8A", "/tmp/x.wav"):
+            self.assertFalse(is_radio(url), url)
+
+    def test_mixed_favorites_file_loads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "favorites.json"
+            entries = [{"url": "https://www.youtube.com/watch?v=jfKfPfyJRdk", "title": "A mix"},
+                       {"url": "https://icepool.silvacast.com/GAYFM.mp3", "title": "GAY FM"}]
+            path.write_text(json.dumps({"version": 1, "favorites": entries}))
+            library = Library(path)
+            self.assertIsNone(library.error)
+            self.assertEqual(library.items, entries)
+
+    def test_add_refuses_an_empty_title(self):
+        with tempfile.TemporaryDirectory() as directory:
+            library = Library(Path(directory) / "favorites.json")
+            with self.assertRaises(OSError):
+                library.add({"url": "https://icepool.silvacast.com/GAYFM.mp3", "title": "  "})
+            self.assertFalse((Path(directory) / "favorites.json").exists())
 
     def test_channel_live(self):
         self.assertEqual(normalize_url("https://youtube.com/@LofiGirl/live?si=abc"), playback.FALLBACK_STREAM_URL)
@@ -149,6 +272,100 @@ class PlaybackTests(unittest.TestCase):
         engine.close()
 
 
+class RadioTests(unittest.TestCase):
+    def resolve(self, url, title=""):
+        engine = playback.Playback(lambda *args: None)
+        try:
+            # Radio must never start a subprocess (yt-dlp) while resolving.
+            with patch("playback.subprocess.Popen", side_effect=AssertionError("spawned a process")) as spawn:
+                result = engine._resolve(engine.generation, {"url": url, "title": title})
+                spawn.assert_not_called()
+            return result
+        finally:
+            engine.close()
+
+    def test_radio_mpv_args(self):
+        command = playback.mpv_command({"url": "https://icepool.silvacast.com/GAYFM.mp3", "is_live": True}, 0)
+        self.assertIn("--ytdl=no", command)
+        self.assertIn("--cache-secs=30", command)
+        self.assertIn("--cache-pause-wait=5", command)
+        self.assertEqual(command[-1], "https://icepool.silvacast.com/GAYFM.mp3")
+        for arg in command:
+            self.assertFalse(arg.startswith(("--ytdl-format", "--ytdl-raw-options", "--demuxer-lavf-o")), arg)
+        # The radio pause-for-cache wait must stay well inside both stall timers.
+        self.assertLess(playback.RADIO_CACHE_PAUSE_WAIT * 2, playback.NO_DATA_TIMEOUT_SECONDS)
+        self.assertLess(playback.RADIO_CACHE_PAUSE_WAIT * 2, playback.STALL_TIMEOUT_SECONDS)
+        youtube = playback.mpv_command(dict(DEFAULT_SOURCE, is_live=True), 70)
+        self.assertIn("--ytdl=yes", youtube)
+
+    def test_icy_stream_is_accepted_and_named(self):
+        with Station() as station:
+            resolved = self.resolve(station.url("/icy"))
+            self.assertEqual(resolved["title"], "Test FM - Pure Dance!")
+            self.assertEqual(resolved["original_title"], "Test FM - Pure Dance!")
+            self.assertTrue(resolved["is_live"])
+            # A saved name wins over icy-name; original_title is still kept.
+            saved = self.resolve(station.url("/icy"), "My station")
+            self.assertEqual((saved["title"], saved["original_title"]), ("My station", "Test FM - Pure Dance!"))
+
+    def test_title_falls_back_to_hostname_never_empty(self):
+        with Station() as station:
+            for path in ("/noname", "/blankname"):
+                resolved = self.resolve(station.url(path))
+                self.assertEqual(resolved["title"], "127.0.0.1")
+                self.assertIsNone(resolved["original_title"])
+
+    def test_rejected_responses(self):
+        cases = {"/html": playback.WEB_PAGE_MESSAGE, "/file": "This looks like a file, not a live stream.",
+                 "/list": playback.PLAYLIST_MESSAGE, "/video": "Unsupported stream type: video/mp4",
+                 "/missing": "The station returned HTTP 404.",
+                 "/redirect-userinfo": "The station redirected to an address that is not allowed.",
+                 "/redirect-file": "The station redirected to an address that is not allowed.",
+                 "/loop": "The station redirected more than 5 times."}
+        with Station() as station:
+            for path, text in cases.items():
+                with self.subTest(path=path), self.assertRaises(RuntimeError) as caught:
+                    self.resolve(station.url(path))
+                self.assertEqual(str(caught.exception), text)
+        with self.assertRaises(RuntimeError) as caught:
+            self.resolve(station.url("/icy"))  # server is gone now
+        self.assertIn("refused", str(caught.exception))
+
+    def test_redirect_is_followed_and_validated(self):
+        with Station() as station:
+            self.assertEqual(playback.probe_stream(station.url("/redirect"))["url"], station.url("/icy"))
+            self.assertEqual(self.resolve(station.url("/redirect"))["title"], "Test FM - Pure Dance!")
+
+    def test_save_and_reload_round_trip(self):
+        with Station() as station, tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "favorites.json"
+            for url in (station.url("/icy"), station.url("/noname")):
+                Library(path).add(self.resolve(url))
+            reloaded = Library(path)
+            self.assertIsNone(reloaded.error)
+            self.assertEqual(reloaded.items, [{"url": station.url("/icy"), "title": "Test FM - Pure Dance!"},
+                                              {"url": station.url("/noname"), "title": "127.0.0.1"}])
+
+    def test_stop_during_slow_station_returns_promptly(self):
+        events = []
+        with Station() as station:
+            engine = playback.Playback(lambda g, s, d: events.append(s))
+            with patch("playback.subprocess.Popen", side_effect=AssertionError("spawned a process")):
+                engine.play({"url": station.url("/slow"), "title": ""})
+                deadline = time.monotonic() + 2
+                while "loading" not in events and time.monotonic() < deadline:
+                    time.sleep(.02)
+                time.sleep(.3)
+                started = time.monotonic()
+                engine.stop()
+                engine.close()
+                elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.5)
+            self.assertFalse(engine._thread.is_alive())
+            self.assertNotIn("metadata", events)
+            self.assertNotIn("error", events)
+
+
 class NativeUITests(unittest.TestCase):
     def test_native_dialogs_and_checkbox(self):
         import dialogs
@@ -213,8 +430,8 @@ class NativeUITests(unittest.TestCase):
                 app._refresh_ui()
                 row = app.popover.save_row
                 return row.accessibilityLabel(), bool(row.isEnabled()), app._save_item.title, app._save_item.callback
-            def metadata(url, youtube_title):
-                app._playback_event(app.player.generation, "metadata", {"source": {"url": url, "title": "ignored", "youtube_title": youtube_title, "is_live": False}})
+            def metadata(url, original_title):
+                app._playback_event(app.player.generation, "metadata", {"source": {"url": url, "title": "ignored", "original_title": original_title, "is_live": False}})
             try:
                 app.library.save([{"url": saved_url, "title": "YouTube name"}])
                 app._rebuild_menu()
@@ -246,10 +463,10 @@ class NativeUITests(unittest.TestCase):
                     self.assertEqual(Library(path).items[0]["title"], "YouTube name")
                     self.assertEqual(app.source["title"], "YouTube name")
 
-                    # Without a known YouTube title, an empty name is refused.
+                    # Without a known original title, an empty name is refused.
                     app._select_source(app.library.items[0] | {"url": other_url})
                     app._select_source(app.library.items[0])
-                    self.assertIsNone(app._youtube_title)
+                    self.assertIsNone(app._original_title)
                     with patch("lofi.text_dialog", return_value=("", False)) as dialog, patch("lofi.message") as refused:
                         app._rename_current_dialog()
                     self.assertNotIn("Leave empty", dialog.call_args.args[1])
@@ -306,6 +523,38 @@ class MpvIntegrationTests(unittest.TestCase):
                     wait_for("finished")
                     self.assertNotIn("error", events)
                     self.assertNotIn("reconnecting", events)
+            finally:
+                engine.close()
+
+    def test_real_mpv_plays_paced_live_radio_and_pid_holds(self):
+        with Station() as station, tempfile.TemporaryDirectory() as directory:
+            events, commands = [], []
+            engine = playback.Playback(lambda g, s, d: events.append(s), str(Path(directory) / "mpv.sock"))
+            original = playback.mpv_command
+            def silent_command(*args):
+                command = original(*args)
+                commands.append(command)
+                return command[:-1] + ["--ao=null", command[-1]]
+            try:
+                # The real resolve path runs: header probe, then mpv.
+                with patch("playback.mpv_command", side_effect=silent_command):
+                    engine.play({"url": station.url("/wav"), "title": ""})
+                    deadline = time.monotonic() + 10
+                    while "playing" not in events and time.monotonic() < deadline:
+                        time.sleep(.05)
+                    self.assertIn("playing", events)
+                    self.assertIn("--ytdl=no", commands[0])
+                    pid = engine.process.pid
+                    first = engine._property("time-pos")
+                    time.sleep(5)
+                    last = engine._property("time-pos")
+                    self.assertIsNotNone(first)
+                    self.assertGreater(last, first + 3)
+                    self.assertEqual(engine.process.pid, pid)
+                    self.assertFalse(engine._property("paused-for-cache"))
+                    self.assertEqual(len(commands), 1)
+                    self.assertNotIn("reconnecting", events)
+                    self.assertNotIn("error", events)
             finally:
                 engine.close()
 

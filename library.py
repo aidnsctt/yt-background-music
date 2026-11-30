@@ -1,5 +1,6 @@
-"""YouTube sources and an atomically saved, local favorites library."""
+"""YouTube and direct radio sources, and an atomically saved favorites library."""
 
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -11,18 +12,63 @@ STREAM_URL = "https://www.youtube.com/watch?v=rFZHOHl-L8A"
 FALLBACK_STREAM_URL = "https://www.youtube.com/@LofiGirl/live"
 DEFAULT_SOURCE = {"url": STREAM_URL, "title": "Lofi Girl — beats to relax/study to"}
 LIBRARY_PATH = Path.home() / "Library/Application Support/Lofi Player/favorites.json"
+YOUTUBE_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be")
+# Any host in these families is YouTube. A malformed link on one of them is
+# rejected; it is never reinterpreted as a radio stream.
+YOUTUBE_FAMILIES = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+_HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+
+
+def _parse_web_url(value):
+    """Parse an http(s) URL with a real host, a valid port and no userinfo."""
+    text = value.strip()
+    if not text or len(text) > 2048 or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise ValueError("Paste a full YouTube link or radio stream address.")
+    parsed = urlparse(text)
+    # Reject any userinfo, even an empty one ("https://@host"): an '@' in the
+    # authority is the classic way to disguise the real host.
+    if parsed.scheme.lower() not in ("https", "http") or "@" in parsed.netloc:
+        raise ValueError("Paste a full YouTube link or radio stream address that starts with https://.")
+    try:
+        parsed.port
+    except ValueError:
+        raise ValueError("The address has an invalid port number.") from None
+    host = parsed.hostname or ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not re.fullmatch(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*", host):
+            raise ValueError("The address has no valid host name.") from None
+    return parsed, host
+
+
+def _is_youtube_host(host):
+    return any(host == family or host.endswith("." + family) for family in YOUTUBE_FAMILIES)
+
+
+def is_radio(url):
+    """True for a direct http(s) stream URL that is not on a YouTube host."""
+    try:
+        _, host = _parse_web_url(url)
+    except ValueError:
+        return False
+    return not _is_youtube_host(host)
 
 
 def normalize_url(value):
-    """Accept individual YouTube videos and explicit channel live endpoints only.
+    """Accept YouTube videos, explicit channel live endpoints, or radio streams.
 
-    Strip playlist/tracking/timestamp parameters; favorites identify a video,
-    rather than a particular share link. Never pass arbitrary URLs to yt-dlp.
+    YouTube: strip playlist/tracking/timestamp parameters; favorites identify a
+    video, rather than a particular share link. Never pass arbitrary URLs to
+    yt-dlp: only these normalized YouTube forms ever reach it.
+
+    Radio: any other http(s) host. The URL is kept as typed (query included,
+    fragment dropped) and is played by mpv directly, never through yt-dlp.
     """
-    parsed = urlparse(value.strip())
-    if parsed.scheme not in ("https", "http") or parsed.username or parsed.password:
-        raise ValueError("Paste a full YouTube video or live stream URL.")
-    if parsed.netloc.lower() not in ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"):
+    parsed, host = _parse_web_url(value)
+    if not _is_youtube_host(host):
+        return parsed._replace(scheme=parsed.scheme.lower(), netloc=parsed.netloc.lower(), fragment="").geturl()
+    if parsed.netloc.lower() not in YOUTUBE_HOSTS:
         raise ValueError("Use a youtube.com or youtu.be link.")
     parts = parsed.path.strip("/").split("/")
     video_id = None
@@ -90,5 +136,9 @@ class Library:
         return url == STREAM_URL or any(item["url"] == url for item in self.items)
 
     def add(self, source):
+        # An empty title would make the whole file fail to load on next start.
+        title = (source.get("title") or "").strip()[:200]
+        if not title:
+            raise OSError("A favorite needs a name.")
         if not self.contains(source["url"]):
-            self.save(self.items + [{"url": source["url"], "title": source["title"]}])
+            self.save(self.items + [{"url": source["url"], "title": title}])

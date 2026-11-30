@@ -439,3 +439,75 @@ a favorite and opened the real Rename Favorite dialog twice. The log shows two
 rewritten as a valid version 1 file with the same two entries. The agent did not
 click the popover; its own row check went through the rendered popover object
 in the test.
+
+## 2026-11-30 — Direct radio streams as favorites
+**Decision:** **Play URL…** (renamed from "Play YouTube URL…") and favorites now
+accept a direct internet radio stream, for example
+`https://icepool.silvacast.com/GAYFM.mp3`. `library.normalize_url` keeps the
+YouTube rules exactly. Every other host is "radio" if the scheme is http/https,
+the host name or IP is real, the port is valid, and the authority holds no `@`
+(even an empty user or password is refused). YouTube is classified by the parsed
+host name (`youtube.com`, `youtu.be`, `youtube-nocookie.com` and their
+subdomains), so a malformed YouTube link is rejected and is never treated as
+radio. Radio URLs keep their query string. `favorites.json` stays version 1, and
+the kind is inferred from the host (`library.is_radio`).
+**Why:** The user wanted a dance station next to the lofi mixes. The 2026-10-25
+entry "Native favorites and temporary YouTube playback" set the rule "Never pass
+arbitrary URLs to yt-dlp". That rule still holds: radio bypasses yt-dlp
+entirely. `_resolve` sends radio to a header probe, and `mpv_command` runs mpv
+with `--ytdl=no` and no `--ytdl-*` options. A schema bump was rejected for the
+same reason the 2026-11-28 rename entry gave: `Library` refuses any other
+version, so older builds would hide everything.
+**Probe:** a GET that reads only the response headers and then closes. It runs
+on a daemon thread with a 5s socket timeout. The worker waits at most 10s and
+checks the session generation every 0.1s, so Stop, switching and Quit never wait
+on a slow station (`close()` still joins only 8s). The probe follows at most 5
+redirects, and each target must pass the same radio validation. MIME is
+normalized: `audio/*` and `application/ogg` pass. `text/html` gets "This is a
+web page, not an audio stream…". Playlists (`.m3u`/`.pls`/mpegurl) are out of
+scope and get a clear message. A response with `Content-Length` and no `icy-*`
+headers is refused as a file. HTTP errors say "The station returned HTTP
+<code>". The title is the saved name, then the trimmed `icy-name`, then the host
+name. It is never empty, because metadata can be saved to `favorites.json` at
+once, and an empty title there makes the whole library fail to load.
+`Library.add` now refuses an empty title as a second guard.
+**Rename (extends 2026-11-28 "Rename the playing favorite from the popover"):**
+the runtime field `youtube_title` is now `original_title`. It holds the YouTube
+title or the station's `icy-name`, so "leave empty to restore" works for both.
+The dialog wording is now "original title". It is still runtime-only.
+**Buffering:** radio uses `--cache=yes --cache-secs=30
+--demuxer-readahead-secs=30 --cache-pause-wait=5`, not the YouTube deep buffer
+or `live_start_index` (an HLS option). A 5s pause-for-cache wait is far below the
+30s no-data and 60s no-progress stall timers. Stall detection, retries, and
+recovery logging are unchanged. The `/live` fallback stays STREAM_URL-only. A
+new stderr line, `Radio stream ok: <mime>, icy-name=…`, records each probe.
+**Measured, not assumed:** the real cushion was about 12s, not 30s. A live
+Icecast stream cannot be read ahead of real time, so the cushion is the
+station's burst on connect. This is the same lesson as the `--cache-secs` dead
+end of 2026-09-17. Raising `cache-secs` for radio would do nothing.
+**Review:** Codex reviewed the plan and agreed, with changes. Those changes are
+applied: strict userinfo, host and port rules; host-based YouTube
+classification; the cancellable probe; redirect validation; the never-empty
+title; and the `original_title` generalization.
+**Trade-offs:** no playlist parsing, no HLS radio, and no SHOUTcast metadata
+titles (current song). Legacy `ICY 200 OK` servers are accepted without a name.
+Rolling back to an older build hides all favorites while a radio entry exists.
+The README explains how to restore `favorites.json.bak-20261130`.
+**Validation:** Serial suite: 27 tests passed. The new tests cover URL rules,
+a mixed favorites file, radio mpv args, and a resolve that never spawns a
+subprocess. They also cover the probe against a local server (icy accepted,
+HTML/file/playlist/video/404 rejected, redirects followed, bad redirects and
+loops refused, host-name fallback), save and reload, and Stop during a slow
+station (returns in under 1.5s). A real mpv test plays a paced local WAV
+stream, and its pid holds while time-pos advances.
+Live: the user's `favorites.json` was backed up to `favorites.json.bak-20261130`.
+GAY FM was added as "GAY FM" through the real probe and `Library.add`.
+`./restart.sh` started the app, and its log had no favorites-load dialog. The
+soak did **not** run inside the menu-bar app: the agent cannot click the menu,
+and the app has no control IPC. A script drove the same `playback.Playback`
+worker, with its real resolve, `mpv_command` and monitor, against the real
+GAY FM URL. It used a separate socket and volume 0. Over 390s, sampled every
+30s, the mpv pid held (one pid), time-pos went from 0.0 to 390.07,
+`demuxer-cache-duration` stayed between 11.9 and 12.1, `paused-for-cache` was
+never true, and there were no `mpv exited` lines or reconnect events. The real
+paste dialog was not clicked.
