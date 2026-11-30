@@ -511,3 +511,7 @@ GAY FM URL. It used a separate socket and volume 0. Over 390s, sampled every
 `demuxer-cache-duration` stayed between 11.9 and 12.1, `paused-for-cache` was
 never true, and there were no `mpv exited` lines or reconnect events. The real
 paste dialog was not clicked.
+
+**Follow-up (2026-11-30):** The user clicked GAY FM in the real menu-bar
+popover and confirmed it plays. This was a short listen, not a timed soak. The
+paste dialog is still not clicked by hand.
