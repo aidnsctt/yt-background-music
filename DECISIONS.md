@@ -515,3 +515,105 @@ paste dialog was not clicked.
 **Follow-up (2026-11-30):** The user clicked GAY FM in the real menu-bar
 popover and confirmed it plays. This was a short listen, not a timed soak. The
 paste dialog is still not clicked by hand.
+
+## 2026-12-02 — Play resumes lofi only if lofi was the last thing playing
+**The bug:** the user paused Spotify with the keyboard Play/Pause key, pressed
+Play again, and lofi started instead of Spotify resuming.
+**What it reverses:** "2026-07-10 — Claim the Play/Pause key when no other app
+holds an audio session". That entry rested on this premise: "**A paused app
+still counts as an owner.** Verified: QuickTime keeps its output session while
+paused." It was tested with QuickTime only, and it is false for Spotify.
+Measured today: with Spotify playing, `osascript -e 'tell application "Spotify"
+to pause'` at 10:22:38 made Spotify's `kAudioProcessPropertyIsRunningOutput`
+drop to 0 within 2s, and it stayed 0 for 40s; after resume it came back. So a
+paused Spotify looked like "nobody holds the key", case 3 fired, and lofi
+started. The flag means "producing output now", not "holds a session".
+**Decision:** Play starts lofi only if lofi was the last thing playing.
+CoreAudio is used for one reliable fact only: "another process is producing
+output now". Nothing is inferred from the absence of output. No timestamp
+comparison and no time window. The logic is pure Python in `mediakeys.py`
+(unit-testable without PyObjC); `lofi.py` wires it up.
+- *State:* `armed` (False at launch) means "lofi is the player Play should
+  resume". Plus `sample_valid`, `sample_ok_at`, `other_now`, and a per-play
+  `tainted` flag.
+- *Poller:* an NSTimer every 0.5s in `NSRunLoopCommonModes`, one sample at
+  launch, and one after `NSWorkspaceDidWakeNotification` (wake disarms). A tick
+  more than 1.5s after the previous one (main-thread stall or sleep) disarms
+  and taints. A sample that sees a non-own pid producing output sets
+  `other_now`, disarms, and taints a play in progress. A clean sample with
+  nobody else never touches `armed`. Any failure, of the process list or of
+  ANY per-object read, makes the sample invalid, disarms and taints. The old
+  `other_app_holds_output` silently skipped per-object read errors; the new
+  `AudioSessions.output_pids` raises instead, because a skipped object could
+  be the app that is playing.
+- *Arming:* a new lofi play clears `tainted` and does not arm. The user's stop
+  (key or menu), or pausing a recorded mix, arms only if this play reached
+  real playback and is not tainted. "Real playback" is a new one-time
+  `advancing` event from `playback.py`: mpv's time-pos moved between two polls
+  while not paused. `is_playing` is not enough, because it includes loading
+  and reconnecting. A play that ends by itself (error, end of a mix) leaves
+  the key unarmed.
+- *Own pids:* every mpv Popen is registered at spawn (`Playback(on_spawn=…)`)
+  and leaves the set only after it has been reaped (`poll()` is not None),
+  plus `os.getpid()`. No time-based grace. The yt-dlp metadata process is not
+  registered: with `--skip-download` it never opens audio output.
+- *Key:* the CGEventTap callback reads cached state only: no CoreAudio calls
+  and no direct logging (lines go to the main thread via `AppHelper.callAfter`,
+  and so does the toggle). The decision is made once on key-down and latched
+  for the matching key-up; auto-repeat downs (data1 bit 0) never act; the latch
+  is cleared when macOS disables and we re-enable the tap. Rules: (1) lofi
+  playing → claim, stop. (2) armed and a valid sample at most 1.5s old and no
+  other audio → claim, start. (3) otherwise pass to macOS. Every press logs
+  its verdict and reason, e.g. `media-keys: passed to macOS (other audio seen
+  after lofi stopped)`.
+- *Passive fallback* (no Accessibility): stop-only, never starts lofi, because
+  it cannot swallow the key and would play over whatever the key resumed.
+**Why not a time window** ("Play starts lofi only if lofi stopped more recently
+than the other app went quiet", or "within N seconds"): it only delays the
+hijack. Pause Spotify, wait past the window, press Play: same bug.
+**Why not a CoreAudio property listener** instead of a poll: it needs ctypes C
+callbacks, registration and teardown per process object as processes come and
+go, and that is more fragile than a 0.5s poll. The poll's cost is measured:
+about 24 ms median per sample (37 process objects), 112 ms on the very first
+call, on the main thread.
+**Why no name-based ignore list** (FluidVoice, notification sounds and so on):
+those apps only make lofi *fail to start* from the key, which is the safe
+direction. An ignore list would be one more thing to keep current.
+**Residual limitations:**
+- Another app that plays and pauses entirely between two 0.5s ticks is missed.
+- After a stall, sleep, a failed sample, a notification sound or dictation,
+  Play goes to macOS until lofi is played and stopped once more (from the menu,
+  or the key while lofi plays).
+- Cold start from the key is no longer possible: right after launch, Play goes
+  to macOS. Start lofi from the menu. This partly brings back the trade-off of
+  "2026-07-10 — Only capture the Play/Pause key while we are playing", but only
+  for the first play.
+- A process that exits between the list read and its per-object read makes
+  that sample fail and disarms. Safe direction; 120 strict samples over 30s
+  live had no failure.
+**Review:** Codex reviewed the design over three rounds; its final verdict was
+AGREE, and this is built as agreed. One addition beyond it: a new play also
+clears `armed`, so a play that ends by itself never leaves a stale arm.
+**Validation (ran):** suite 44 tests passed, 16 of them new: the pure decision
+function, the poller with a fake CoreAudio (success, failure streak, other pid,
+own pid), the own-pid registry with a fake Popen, the key latch (down, up,
+auto-repeat, orphan up, reset), launch with Spotify already paused, the
+overlap case, a stale sample, a tick gap, wake, stop during loading, and a real
+`NSEvent` through `_media_key_tap_callback` on a real `LofiPlayer`. The real
+mpv radio test now also checks one `advancing` event and spawn registration.
+Live, after `./restart.sh` (log: `CGEventTap active`), with synthetic
+NX_SYSDEFINED key events posted at `kCGHIDEventTap`:
+- Bug, from launch: Spotify play, 5s, pause, 4s, Play key. Spotify went
+  `paused` → `playing`, no mpv started, log `passed to macOS (lofi has not
+  played since launch)`.
+- Resume: Spotify paused; lofi started from the popover's Play button (pressed
+  through Accessibility, the same action as a click); time-pos advanced; Play
+  key → `claimed (stopped lofi)`, `lofi stopped — Play will resume lofi`;
+  Play key → `claimed (lofi was last playing)`, new mpv started.
+- Soak: 211s on that mpv. The pid held (one pid), time-pos advanced 210.5s,
+  `paused-for-cache` was never true, no `mpv exited` lines.
+- Bug, from armed: Play key stopped lofi (armed); Spotify play 5s, pause, 4s;
+  Play key → `passed to macOS (other audio seen after lofi stopped)`, Spotify
+  `paused` → `playing`, no mpv.
+Not tested live: the real hardware key (only synthetic events), sleep/wake, a
+stalled main thread, the passive fallback, and pausing a recorded mix.

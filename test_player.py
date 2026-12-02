@@ -478,6 +478,279 @@ class NativeUITests(unittest.TestCase):
 
 
 @unittest.skipUnless(Path(playback.MPV_BIN).exists(), "mpv is required")
+class FakeAudio:
+    """Stands in for AudioSessions.output_pids: a set of pids, or a failure."""
+
+    def __init__(self):
+        self.pids = set()
+        self.fail = False
+
+    def __call__(self):
+        if self.fail:
+            raise OSError("AudioObjectGetPropertyData(sel=1885958767) err=560947818")
+        return set(self.pids)
+
+
+class FakeProc:
+    def __init__(self, pid):
+        self.pid = pid
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+
+OWN = 100        # this app
+SPOTIFY = 4242   # "Spotify Helper"
+
+
+class MediaKeyTests(unittest.TestCase):
+    def make(self):
+        import mediakeys
+        audio = FakeAudio()
+        state = mediakeys.MediaKeyState(sample_fn=audio, own_pids_fn=lambda: {OWN},
+                                        name_fn=lambda pid: "Spotify Helper")
+        return mediakeys, audio, state
+
+    def play_and_stop(self, state, t, reached=True):
+        state.on_play_started()
+        state.tick(t, True)
+        if reached:
+            state.on_playback_reached()
+        state.tick(t + .5, True)
+        return state.on_stopped()
+
+    def test_decide_play_key(self):
+        from mediakeys import decide_play_key, REASON_SAMPLE, REASON_OTHER_AUDIO, REASON_NEVER_PLAYED
+        self.assertEqual(decide_play_key(True, False, False, None, True), (True, "stop", "stopped lofi"))
+        self.assertEqual(decide_play_key(False, True, True, .4, False), (True, "start", "lofi was last playing"))
+        self.assertEqual(decide_play_key(False, False, True, .4, False), (False, None, REASON_NEVER_PLAYED))
+        self.assertEqual(decide_play_key(False, True, True, .4, True), (False, None, REASON_OTHER_AUDIO))
+        self.assertEqual(decide_play_key(False, True, False, .4, False), (False, None, REASON_SAMPLE))
+        self.assertEqual(decide_play_key(False, True, True, 1.6, False), (False, None, REASON_SAMPLE))
+        self.assertEqual(decide_play_key(False, True, True, None, False), (False, None, REASON_SAMPLE))
+
+    def test_normal_stop_then_play_is_claimed(self):
+        mk, audio, state = self.make()
+        line = self.play_and_stop(state, 0)
+        self.assertTrue(state.armed)
+        self.assertIn("Play will resume lofi", line)
+        state.tick(1.0, False)
+        self.assertEqual(state.decide(1.2, False), (True, "start", "lofi was last playing"))
+
+    def test_bug_spotify_paused_after_lofi_stopped_passes(self):
+        mk, audio, state = self.make()
+        self.play_and_stop(state, 0)
+        audio.pids = {SPOTIFY}
+        lines = state.tick(1.0, False)
+        self.assertEqual(lines, ["media-keys: other audio seen (Spotify Helper) — Play now goes to macOS"])
+        self.assertFalse(state.armed)
+        audio.pids = set()  # Spotify paused: its output drops to 0
+        self.assertEqual(state.tick(1.5, False), ["media-keys: other audio stopped"])
+        self.assertTrue(state.sample_valid)
+        self.assertFalse(state.armed)  # absence of output never re-arms
+        self.assertEqual(state.decide(1.6, False), (False, None, mk.REASON_OTHER_AUDIO))
+
+    def test_startup_with_spotify_already_paused_passes(self):
+        mk, audio, state = self.make()
+        state.tick(0, False)
+        self.assertTrue(state.sample_valid)
+        self.assertEqual(state.decide(.2, False), (False, None, mk.REASON_NEVER_PLAYED))
+
+    def test_overlap_spotify_pauses_before_lofi_stops(self):
+        mk, audio, state = self.make()
+        state.on_play_started()
+        state.on_playback_reached()
+        state.tick(0, True)
+        audio.pids = {SPOTIFY}
+        state.tick(.5, True)
+        self.assertTrue(state.tainted)
+        audio.pids = set()
+        state.tick(1.0, True)
+        line = state.on_stopped()
+        self.assertFalse(state.armed)
+        self.assertIn(mk.REASON_OVERLAP, line)
+        state.tick(1.5, False)
+        self.assertEqual(state.decide(1.6, False), (False, None, mk.REASON_OVERLAP))
+
+    def test_stale_sample_passes(self):
+        mk, audio, state = self.make()
+        self.play_and_stop(state, 0)
+        self.assertTrue(state.armed)
+        self.assertEqual(state.decide(2.6, False), (False, None, mk.REASON_SAMPLE))
+
+    def test_tick_gap_disarms(self):
+        mk, audio, state = self.make()
+        self.play_and_stop(state, 0)
+        lines = state.tick(2.1, False)
+        self.assertFalse(state.armed)
+        self.assertIn("main thread stalled or the Mac slept", lines[0])
+        self.assertEqual(state.decide(2.2, False), (False, None, mk.REASON_GAP))
+
+    def test_tick_gap_while_playing_taints(self):
+        mk, audio, state = self.make()
+        state.on_play_started()
+        state.on_playback_reached()
+        state.tick(0, True)
+        state.tick(5, True)
+        self.assertTrue(state.tainted)
+        state.on_stopped()
+        self.assertFalse(state.armed)
+
+    def test_wake_disarms(self):
+        mk, audio, state = self.make()
+        self.play_and_stop(state, 0)
+        state.on_wake(False)
+        self.assertFalse(state.armed)
+        self.assertFalse(state.sample_valid)
+
+    def test_stop_during_loading_does_not_arm(self):
+        mk, audio, state = self.make()
+        line = self.play_and_stop(state, 0, reached=False)
+        self.assertFalse(state.armed)
+        self.assertIn(mk.REASON_NOT_REACHED, line)
+
+    def test_sample_failure_disarms_and_logs_once_per_streak(self):
+        mk, audio, state = self.make()
+        self.play_and_stop(state, 0)
+        audio.fail = True
+        first = state.tick(1.0, False)
+        self.assertEqual(len(first), 1)
+        self.assertIn("CoreAudio sample failed", first[0])
+        self.assertFalse(state.sample_valid)
+        self.assertFalse(state.armed)
+        self.assertEqual(state.tick(1.5, False), [])
+        audio.fail = False
+        self.assertEqual(state.tick(2.0, False), ["media-keys: CoreAudio sample works again"])
+        self.assertFalse(state.armed)  # recovery does not re-arm
+
+    def test_failure_while_playing_taints(self):
+        mk, audio, state = self.make()
+        state.on_play_started()
+        state.on_playback_reached()
+        audio.fail = True
+        state.tick(0, True)
+        audio.fail = False
+        state.tick(.5, True)
+        state.on_stopped()
+        self.assertFalse(state.armed)
+        self.assertEqual(state.disarm_reason, mk.REASON_SAMPLE)
+
+    def test_own_pid_audio_is_ignored(self):
+        mk, audio, state = self.make()
+        self.play_and_stop(state, 0)
+        audio.pids = {OWN}
+        self.assertEqual(state.tick(1.0, False), [])
+        self.assertTrue(state.armed)
+        self.assertFalse(state.other_now)
+
+    def test_no_probe_never_starts(self):
+        import mediakeys
+        state = mediakeys.MediaKeyState(sample_fn=None)
+        state.on_play_started()
+        state.on_playback_reached()
+        state.tick(0, True)
+        state.on_stopped()
+        state.tick(.5, False)
+        self.assertFalse(state.decide(.6, False)[0])
+
+    def test_own_pids_leave_only_after_reaped(self):
+        from mediakeys import OwnPids
+        registry = OwnPids(self_pid=OWN)
+        proc = FakeProc(555)
+        registry.register(proc)
+        self.assertEqual(registry.pids(), {OWN, 555})
+        self.assertEqual(registry.pids(), {OWN, 555})  # still alive: stays
+        proc.returncode = 0
+        self.assertEqual(registry.pids(), {OWN})
+
+    def test_latch_down_up_and_repeat(self):
+        from mediakeys import KeyLatch, KEY_DOWN, KEY_UP
+        latch, calls = KeyLatch(), []
+        def decide():
+            calls.append(1)
+            return (True, "start", "lofi was last playing")
+        self.assertEqual(latch.on_event(KEY_DOWN, False, decide), (True, "start", "lofi was last playing"))
+        self.assertEqual(latch.on_event(KEY_DOWN, True, decide), (True, None, None))   # auto-repeat
+        self.assertEqual(latch.on_event(KEY_UP, False, decide), (True, None, None))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(latch.on_event(KEY_UP, False, decide), (False, None, None))   # orphan up
+        self.assertEqual(latch.on_event(KEY_DOWN, True, decide), (False, None, None))  # orphan repeat
+        latch.on_event(KEY_DOWN, False, lambda: (False, None, "x"))
+        latch.reset()
+        self.assertEqual(latch.on_event(KEY_UP, False, decide), (False, None, None))
+        self.assertEqual(len(calls), 1)
+
+    def test_app_tap_callback_end_to_end(self):
+        """Real LofiPlayer + real NSEvent through the tap callback."""
+        from AppKit import NSEvent
+        import lofi
+        from lofi import LofiPlayer
+        audio = FakeAudio()
+        fake_sessions = type("S", (), {"output_pids": staticmethod(audio)})()
+
+        def key(state):
+            event = NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+                14, (0, 0), 0xA00, 0, 0, None, 8, (16 << 16) | (state << 8), -1)
+            return event.CGEvent()
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(LofiPlayer, "_setup_media_keys"), patch.object(LofiPlayer, "_make_audio_sessions", return_value=fake_sessions), patch("lofi.Library", return_value=Library(Path(directory) / "favorites.json")):
+            app = LofiPlayer()
+            queued = []
+            clock = [100.0]
+            try:
+                with patch("lofi.AppHelper.callAfter", side_effect=lambda fn, *a: queued.append((fn, a))), \
+                     patch("lofi.time.monotonic", side_effect=lambda: clock[0]), \
+                     patch.object(app.player, "play"), patch.object(app.player, "stop"), \
+                     patch.object(app, "_update_ui", side_effect=lambda fn: fn()):
+                    def press():
+                        down = app._media_key_tap_callback(None, lofi.NX_SYSDEFINED, key(0x0A), None)
+                        up = app._media_key_tap_callback(None, lofi.NX_SYSDEFINED, key(0x0B), None)
+                        actions = [fn for fn, _ in queued if fn == app.toggle]
+                        logs = [a[0] for fn, a in queued if fn == app._log]
+                        queued.clear()
+                        for _ in actions:
+                            app.toggle(None)
+                        return down is None, up is None, len(actions), logs
+                    def tick():
+                        clock[0] += .5
+                        app._media_key_tick()
+
+                    tick()
+                    # Launch: Play goes to macOS.
+                    self.assertEqual(press(), (False, False, 0, ["media-keys: passed to macOS (lofi has not played since launch)"]))
+                    # Start from the menu; stop during loading: no arm.
+                    app._play()
+                    tick()
+                    self.assertEqual(press()[:3], (True, True, 1))
+                    self.assertEqual(app.status, "stopped")
+                    tick()
+                    self.assertEqual(press()[:3], (False, False, 0))
+                    # Start, reach playback, stop with the key: armed.
+                    app._play()
+                    app._playback_event(app.player.generation, "playing", {})
+                    app._playback_event(app.player.generation, "advancing", {})
+                    tick()
+                    self.assertEqual(press(), (True, True, 1, ["media-keys: claimed (stopped lofi)"]))
+                    tick()
+                    self.assertEqual(press(), (True, True, 1, ["media-keys: claimed (lofi was last playing)"]))
+                    self.assertEqual(app.status, "loading")
+                    app._playback_event(app.player.generation, "playing", {})
+                    app._playback_event(app.player.generation, "advancing", {})
+                    tick()
+                    press()  # stop again: armed
+                    self.assertTrue(app._media_keys.armed)
+                    # The bug: Spotify plays, then pauses. Play must go to macOS.
+                    audio.pids = {SPOTIFY}
+                    tick()
+                    audio.pids = set()
+                    tick()
+                    self.assertEqual(press(), (False, False, 0, ["media-keys: passed to macOS (other audio seen after lofi stopped)"]))
+                    self.assertEqual(app.status, "stopped")
+            finally:
+                app.player.close()
+
+
 class MpvIntegrationTests(unittest.TestCase):
     def test_real_mpv_pause_resume_and_natural_completion(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -528,8 +801,8 @@ class MpvIntegrationTests(unittest.TestCase):
 
     def test_real_mpv_plays_paced_live_radio_and_pid_holds(self):
         with Station() as station, tempfile.TemporaryDirectory() as directory:
-            events, commands = [], []
-            engine = playback.Playback(lambda g, s, d: events.append(s), str(Path(directory) / "mpv.sock"))
+            events, commands, spawned = [], [], []
+            engine = playback.Playback(lambda g, s, d: events.append(s), str(Path(directory) / "mpv.sock"), on_spawn=spawned.append)
             original = playback.mpv_command
             def silent_command(*args):
                 command = original(*args)
@@ -551,6 +824,8 @@ class MpvIntegrationTests(unittest.TestCase):
                     self.assertIsNotNone(first)
                     self.assertGreater(last, first + 3)
                     self.assertEqual(engine.process.pid, pid)
+                    self.assertEqual([proc.pid for proc in spawned], [pid])
+                    self.assertEqual(events.count("advancing"), 1)
                     self.assertFalse(engine._property("paused-for-cache"))
                     self.assertEqual(len(commands), 1)
                     self.assertNotIn("reconnecting", events)

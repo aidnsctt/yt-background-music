@@ -179,9 +179,12 @@ def ipc(command, socket_path=MPV_SOCKET):
 
 
 class Playback:
-    def __init__(self, callback, socket_path=MPV_SOCKET):
+    def __init__(self, callback, socket_path=MPV_SOCKET, on_spawn=None):
         self.callback = callback
         self.socket_path = socket_path
+        # Called with every mpv Popen right after spawn, so the media-key code
+        # knows its audio is ours (mediakeys.OwnPids).
+        self.on_spawn = on_spawn
         self.generation = 0
         self.process = None
         self.metadata_process = None
@@ -298,6 +301,8 @@ class Playback:
         if os.path.exists(COOKIES_FILE):
             args += ["--cookies", COOKIES_FILE]
         # communicate drains both pipes, including large format lists.
+        # Not registered with on_spawn: yt-dlp with --skip-download never
+        # opens an audio output, so it cannot be mistaken for another player.
         proc = self.metadata_process = subprocess.Popen(args + [source["url"]], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         deadline = time.monotonic() + 45
         try:
@@ -366,6 +371,8 @@ class Playback:
             proc = self.process = subprocess.Popen(
                 mpv_command(effective, self.volume, position, self.socket_path),
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if self.on_spawn is not None:
+                self.on_spawn(proc)
             def drain(stream, buffer):
                 for line in iter(stream.readline, b""):
                     buffer.append(line.decode(errors="replace").strip())
@@ -409,6 +416,7 @@ class Playback:
         applied_pause = False
         applied_volume = self.volume
         announced = False
+        advanced = False
         progress_second = None
         while self._active(generation):
             if proc.poll() is not None:
@@ -460,6 +468,11 @@ class Playback:
                     announced = True
                     self._emit(generation, "paused" if applied_pause else "playing")
                 if pos != last_position:
+                    if last_position is not None and not applied_pause and not advanced:
+                        # Real playback, not just loading: time-pos moved
+                        # between two polls. The media-key code arms on this.
+                        advanced = True
+                        self._emit(generation, "advancing")
                     last_position = pos
                     last_progress = now
                     if now - started >= 60:

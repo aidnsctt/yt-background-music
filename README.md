@@ -155,6 +155,8 @@ If the socket file does not exist, mpv is not running.
 | A pasted link will not play | The video may be private, removed, restricted, upcoming, or extraction may have timed out. | Check the menu error and `/tmp/lofi-player.log`; use Retry or choose another URL. The player will not substitute a different source. |
 | Radio station is silent or will not start | The station is offline, you pasted the station's web page instead of its stream, the link is a playlist file (`.m3u`/`.pls`), or the stream type is not audio. The menu error says which one. | Open the stream URL in a browser: a working stream plays audio or downloads, a web page shows a page. Use the direct stream address (often ending in `.mp3` or `.aac`, or found inside the `.m3u`/`.pls` file). Check `/tmp/lofi-player.log` for `Radio stream ok` or `Playback failed` and `mpv exited` lines. |
 | Radio favorite restarts every few minutes | The station closes the connection (server restart, listener limit), mpv exits, and the app reconnects. | Look for `mpv exited` lines in `/tmp/lofi-player.log`. If they repeat often, the station is unstable; try its other stream address (another bitrate or mirror). |
+| The Play key starts lofi instead of resuming Spotify (or another app) | Fixed 2026-12-02. A paused Spotify stops producing audio, so the old rule saw "nobody playing" and started lofi. Now the key starts lofi only if lofi was the last thing playing. | Read the `media-keys:` lines in `/tmp/lofi-player.log`. Each press logs `claimed (…)` or `passed to macOS (…)` with its reason, and the poller logs `other audio seen (<app>)`. If lofi still starts, the log shows which rule claimed the key. |
+| The Play key does not start lofi | Expected after launch, after another app played sound (Spotify, a video, a notification sound, dictation), after sleep, or after lofi stopped while still loading. In those cases the key goes to macOS, so it cannot take over another app. | Start lofi once from the menu-bar popover. After you stop it with the key or the menu, the key starts it again. The log line `media-keys: passed to macOS (<reason>)` says why. |
 | Favorites cannot be loaded or saved | The local favorites file is malformed, unsupported, or not writable. | Follow the dialog's path, preserve a backup, and repair the file or permissions. Playback and the pinned default remain available. |
 
 For the full reasoning behind each of these settings, read `DECISIONS.md`.
@@ -167,7 +169,9 @@ For the full reasoning behind each of these settings, read `DECISIONS.md`.
 
 The standard-library test runner is single-process. The suite covers URL
 normalization, atomic persistence, stale-source cancellation, retry position,
-pause and EOF handling, and native menu/dialog construction. Its mpv integration
+pause and EOF handling, native menu/dialog construction, and the Play/Pause key
+ownership rules in `mediakeys.py` (with a fake CoreAudio, plus one test that
+sends a real `NSEvent` through the tap callback). Its mpv integration
 tests use a short local WAV, a local paced radio-like HTTP stream, and a null
 audio output. The radio header-probe tests run against a local test server. The
 suite does not access YouTube or real stations, and it does not modify your real

@@ -2,18 +2,19 @@
 """Native macOS menu bar player for YouTube radio and saved mixes."""
 
 import ctypes
-import os
 import struct
 import signal
 import sys
+import time
 import rumps
 import objc
 from AppKit import (
     NSSlider, NSView, NSTextField, NSFont, NSMakeRect, NSEvent, NSSystemDefined,
     NSWindow, NSBackingStoreBuffered, NSApplication,
     NSApplicationActivationPolicyRegular, NSApplicationActivationPolicyAccessory,
+    NSWorkspace, NSWorkspaceDidWakeNotification,
 )
-from Foundation import NSObject, NSURL, NSURLRequest
+from Foundation import NSObject, NSURL, NSURLRequest, NSTimer, NSRunLoop, NSRunLoopCommonModes
 from PyObjCTools import AppHelper
 from WebKit import WKWebView, WKWebViewConfiguration, WKWebsiteDataStore
 import Quartz
@@ -22,6 +23,7 @@ from library import Library, DEFAULT_SOURCE, STREAM_URL, normalize_url
 from playback import Playback, COOKIES_FILE, is_bot_challenge
 from dialogs import text_dialog, manage_dialog, message
 from popover import PlayerPopover
+from mediakeys import MediaKeyState, OwnPids, KeyLatch, POLL_INTERVAL
 
 
 NSWindowStyleMaskTitled = 1 << 0
@@ -39,12 +41,13 @@ NX_KEYTYPE_PLAY = 16
 
 
 class AudioSessions:
-    """Ask CoreAudio which processes currently hold an output audio session.
+    """Ask CoreAudio which processes are producing output audio right now.
 
-    Used to decide whether some *other* app owns the Play/Pause key. A process
-    shows up here while it is playing AND while it is merely paused (verified on
-    macOS 26.5 with QuickTime), which is exactly the ownership rule we want: if a
-    YouTube video is paused, Play should resume that video, not start lofi.
+    Used for one fact only: "another process is playing now". A paused app does
+    NOT reliably show up here. QuickTime kept its output while paused, but a
+    paused Spotify drops kAudioProcessPropertyIsRunningOutput to 0 within about
+    2s (measured 2026-12-02). So absence of output proves nothing, and the
+    media-key code never infers "nobody owns the key" from it (mediakeys.py).
 
     Public CoreAudio API (process objects, macOS 14.4+). We do NOT use the
     private MediaRemote framework: since macOS 15.4 its now-playing queries
@@ -102,26 +105,29 @@ class AudioSessions:
             raise OSError(f"AudioObjectGetPropertyData(process list) err={err}")
         return buf[: size.value // ctypes.sizeof(ctypes.c_uint32)]
 
-    def other_app_holds_output(self, exclude_pids):
-        """True if a process other than ours holds an output session.
+    def output_pids(self):
+        """Pids of every process producing output now.
 
-        Fails open (returns True) if CoreAudio can't answer: better to let the
-        key through to whatever else might be playing than to hijack it.
-        """
-        try:
-            objects = self._process_objects()
-        except OSError:
-            return True
-        for obj in objects:
-            try:
-                if not self._get(obj, self._IS_RUNNING_OUTPUT, ctypes.c_uint32):
-                    continue
-                pid = self._get(obj, self._PID, ctypes.c_int32)
-            except OSError:
-                continue
-            if pid not in exclude_pids:
-                return True
-        return False
+        Strict: raises OSError if the list OR any single per-process read
+        fails. A skipped object could be the very app that is playing, so a
+        partial answer must never count as "nobody else is playing"."""
+        pids = set()
+        for obj in self._process_objects():
+            if self._get(obj, self._IS_RUNNING_OUTPUT, ctypes.c_uint32):
+                pids.add(self._get(obj, self._PID, ctypes.c_int32))
+        return pids
+
+    _libproc = None
+
+    @classmethod
+    def process_name(cls, pid):
+        """Short process name for the log (e.g. "Spotify Helper"), or None."""
+        if cls._libproc is None:
+            cls._libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        buf = ctypes.create_string_buffer(256)
+        if cls._libproc.proc_name(ctypes.c_int(pid), buf, ctypes.c_uint32(256)) <= 0:
+            return None
+        return buf.value.decode(errors="replace")
 
 
 class SliderTarget(NSObject):
@@ -135,6 +141,23 @@ class SliderTarget(NSObject):
     def sliderChanged_(self, sender):
         if self._callback:
             self._callback(int(sender.intValue()))
+
+
+class _MediaKeyPoller(NSObject):
+    """NSTimer and wake-notification target for the media-key poller."""
+
+    def initWithApp_(self, app):
+        self = objc.super(_MediaKeyPoller, self).init()
+        if self is None:
+            return None
+        self._app = app
+        return self
+
+    def tick_(self, _timer):
+        self._app._media_key_tick()
+
+    def didWake_(self, _notification):
+        self._app._media_key_wake()
 
 
 class _AuthWindowDelegate(NSObject):
@@ -172,13 +195,22 @@ class LofiPlayer(rumps.App):
         self._original_title = None
         self._dialog_open = False
         self._fallback = False
-        self.player = Playback(self._playback_event)
+        self._own_pids = OwnPids()
+        self.player = Playback(self._playback_event, on_spawn=self._own_pids.register)
         self._auth_window = None
         self._auth_window_delegate = None
         self._auth_web_view = None
         self._event_tap = None
         self._event_tap_source = None
+        self._media_key_poller = None
+        self._media_key_timer = None
         self._audio_sessions = self._make_audio_sessions()
+        self._media_keys = MediaKeyState(
+            sample_fn=self._audio_sessions.output_pids if self._audio_sessions else None,
+            own_pids_fn=self._own_pids.pids,
+            name_fn=AudioSessions.process_name,
+        )
+        self._key_latch = KeyLatch()
 
         self.play_pause_button = rumps.MenuItem("▶  Play", callback=self.toggle)
 
@@ -236,8 +268,6 @@ class LofiPlayer(rumps.App):
         """
         try:
             sessions = AudioSessions()
-            # Probe the raw call, not other_app_holds_output() — that one fails
-            # open and would swallow the very error we're testing for.
             sessions._process_objects()
             return sessions
         except Exception as exc:
@@ -309,10 +339,11 @@ class LofiPlayer(rumps.App):
         least stops us (Music will still pop up until permission is granted).
 
         The tap stays installed at all times, but it only *claims* the key when
-        we own it (see _owns_media_keys): when we're playing, or when no other
-        app holds an audio session. Otherwise the event is passed straight
-        through, so Spotify, YouTube, and the rest of macOS keep their normal
-        Play/Pause behavior."""
+        we own it (mediakeys.decide_play_key): when we're playing (the key
+        stops us), or when lofi was the last thing playing (the key starts us
+        again). Otherwise the event is passed straight through, so Spotify,
+        YouTube, and the rest of macOS keep their normal Play/Pause behavior.
+        A 0.5s poller keeps the ownership state current (_media_key_tick)."""
         tap = Quartz.CGEventTapCreate(
             Quartz.kCGSessionEventTap,
             Quartz.kCGHeadInsertEventTap,
@@ -341,63 +372,89 @@ class LofiPlayer(rumps.App):
             Quartz.CFRunLoopGetCurrent(), source, Quartz.kCFRunLoopCommonModes
         )
         Quartz.CGEventTapEnable(tap, True)
+        self._start_media_key_poller()
+
+    def _start_media_key_poller(self):
+        """Sample CoreAudio every 0.5s on the main run loop, once now, and
+        again after every wake. NSRunLoopCommonModes keeps it ticking while a
+        menu is open; a tick that arrives late disarms (mediakeys.MAX_TICK_GAP)."""
+        self._media_key_poller = _MediaKeyPoller.alloc().initWithApp_(self)
+        self._media_key_tick()
+        timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
+            POLL_INTERVAL, self._media_key_poller, b"tick:", None, True
+        )
+        NSRunLoop.currentRunLoop().addTimer_forMode_(timer, NSRunLoopCommonModes)
+        self._media_key_timer = timer
+        NSWorkspace.sharedWorkspace().notificationCenter().addObserver_selector_name_object_(
+            self._media_key_poller, b"didWake:", NSWorkspaceDidWakeNotification, None
+        )
+
+    def _media_key_tick(self):
+        try:
+            lines = self._media_keys.tick(time.monotonic(), self.is_playing)
+        except Exception as exc:
+            lines = [f"media-keys: poller error ({exc!r})"]
+        for line in lines:
+            self._log(line)
+
+    def _media_key_wake(self):
+        for line in self._media_keys.on_wake(self.is_playing):
+            self._log(line)
+        self._media_key_tick()
+
+    @staticmethod
+    def _log(line):
+        print(line, file=sys.stderr, flush=True)
+
+    def _log_later(self, line):
+        """Log from the event-tap callback without writing inside it."""
+        AppHelper.callAfter(self._log, line)
 
     def _media_key_tap_callback(self, proxy, event_type, cg_event, refcon):
+        """Runs for every media-key event. It must stay fast: no CoreAudio
+        calls and no direct logging here, only cached state (mediakeys.py)."""
         # The OS disables a tap that's too slow or interrupted; re-enable it.
         if event_type in (
             Quartz.kCGEventTapDisabledByTimeout,
             Quartz.kCGEventTapDisabledByUserInput,
         ):
+            # A key-up may have been lost while disabled: drop the latch.
+            self._key_latch.reset()
             if self._event_tap is not None:
                 Quartz.CGEventTapEnable(self._event_tap, True)
+            self._log_later(f"media-keys: event tap disabled by macOS (type {event_type}) — re-enabled")
             return cg_event
         try:
             ns_event = NSEvent.eventWithCGEvent_(cg_event)
-            if ns_event is not None and ns_event.subtype() == 8:  # 8 = media keys
-                data = ns_event.data1()
-                key_code = (data & 0xFFFF0000) >> 16
-                key_state = (data & 0xFF00) >> 8  # 0x0A = down, 0x0B = up
-                if key_code == NX_KEYTYPE_PLAY and self._owns_media_keys():
-                    if key_state == 0x0A:  # act only on key-down
-                        self.toggle(None)
-                    return None  # swallow down+up so Apple Music never sees it
-        except Exception:
-            pass
+            if ns_event is None or ns_event.subtype() != 8:  # 8 = media keys
+                return cg_event
+            data = ns_event.data1()
+            key_code = (data & 0xFFFF0000) >> 16
+            if key_code != NX_KEYTYPE_PLAY:
+                return cg_event
+            key_state = (data & 0xFF00) >> 8  # 0x0A = down, 0x0B = up
+            repeat = bool(data & 0x1)         # auto-repeat flag
+            claim, action, reason = self._key_latch.on_event(
+                key_state, repeat,
+                lambda: self._media_keys.decide(time.monotonic(), self.is_playing),
+            )
+            if reason is not None:
+                verdict = "claimed" if claim else "passed to macOS"
+                self._log_later(f"media-keys: {verdict} ({reason})")
+            if action is not None:
+                AppHelper.callAfter(self.toggle, None)
+            # Swallow down+up of a claimed press so Apple Music never sees it.
+            return None if claim else cg_event
+        except Exception as exc:
+            self._log_later(f"media-keys: tap callback error ({exc!r}) — key passed to macOS")
         return cg_event
-
-    def _owns_media_keys(self):
-        """Decide whether the Play/Pause key belongs to us on this press.
-
-        Three cases:
-          1. We're playing            -> ours; the key stops us.
-          2. Another app holds an     -> theirs; pass the key through so Spotify
-             output audio session        or a YouTube tab plays/pauses normally.
-             (playing or paused)
-          3. Nothing else holds one   -> ours; the key starts us.
-
-        Case 2 covers paused apps on purpose: a paused YouTube video should
-        resume on Play, not be shadowed by lofi starting up.
-        """
-        if self.is_playing:
-            return True
-        if self._audio_sessions is None:
-            return False  # can't tell who else is around; never hijack the key
-        return not self._audio_sessions.other_app_holds_output(self._own_pids())
-
-    def _own_pids(self):
-        """Pids whose audio sessions are ours, not "another app's".
-
-        The worker keeps its process reference until teardown finishes, so a
-        dying mpv does not look like another app during a rapid Stop/Play."""
-        pids = {os.getpid()}
-        for proc in (self.player.process,):
-            if proc is not None and proc.poll() is None:
-                pids.add(proc.pid)
-        return pids
 
     def _setup_media_keys_passive(self):
         """Fallback when no Accessibility permission: observe the Play key and
-        stop playback, but we can't stop Music from also opening."""
+        stop playback, but we can't stop Music from also opening.
+
+        Stop-only: a passive monitor cannot swallow the key, so starting lofi
+        here would play on top of whatever the key also resumed."""
         def _handle_media_key(event):
             try:
                 if event.subtype() != 8:
@@ -405,14 +462,17 @@ class LofiPlayer(rumps.App):
                 data = event.data1()
                 key_code = (data & 0xFFFF0000) >> 16
                 key_state = (data & 0xFF00) >> 8
+                repeat = bool(data & 0x1)
                 if (
                     key_code == NX_KEYTYPE_PLAY
                     and key_state == 0x0A
-                    and self._owns_media_keys()
+                    and not repeat
+                    and self.is_playing
                 ):
+                    self._log("media-keys: passive monitor stopped lofi")
                     self.toggle(None)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._log(f"media-keys: passive monitor error ({exc!r})")
 
         NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
             0x00004000,  # NSEventMaskSystemDefined
@@ -497,6 +557,10 @@ class LofiPlayer(rumps.App):
                 if self.popover:
                     self.popover.update_progress()
                 return
+            if status == "advancing":
+                # time-pos moved: this play reached real playback.
+                self._media_keys.on_playback_reached()
+                return
             if status == "metadata":
                 self.source = details["source"]
                 # Read before the library name below replaces the title.
@@ -540,6 +604,7 @@ class LofiPlayer(rumps.App):
         self._fallback = False
         self.status = "loading"
         self.position = 0
+        self._media_keys.on_play_started()
         self.player.play(self.source)
         self._refresh_ui()
 
@@ -549,6 +614,11 @@ class LofiPlayer(rumps.App):
         elif self.status in ("playing", "paused"):
             self.player.paused = self.status == "playing"
             self.status = "paused" if self.player.paused else "playing"
+            # Pausing a recorded mix counts as a stop for the Play key.
+            if self.player.paused:
+                self._log(self._media_keys.on_stopped())
+            else:
+                self._media_keys.on_play_started(resume=True)
             self._refresh_ui()
         else:
             self._play()
@@ -816,6 +886,9 @@ class LofiPlayer(rumps.App):
         self.player.stop()
         self._save_pending = False
         self.status = "stopped"
+        # Arms the Play key only if this play reached real playback and
+        # nothing else played meanwhile (mediakeys.MediaKeyState.on_stopped).
+        self._log(self._media_keys.on_stopped())
         self._refresh_ui()
 
     def quit_app(self, _):
