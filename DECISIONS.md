@@ -690,3 +690,40 @@ recorded mix from the popover. Sampled every 30s from 10:29:09 to 10:35:10
 app pid did not change.
 **Not tested:** a real sleep, a real DarkWake, and the real network loss after
 wake. The notifications were posted by the harness, not by macOS.
+
+## 2026-12-04 — Favorites list shows whole rows
+**The complaint:** the favorites list was "a tiny scroll window": only about
+2.5 rows showed, rows were cut off in the middle of the text, and the error
+state shrank it to 2 rows.
+**Cause:** `popover.py` capped the list at 4 rows (2 in the error state) in an
+`NSScrollView`. The scroll view kept the default automatic content insets,
+which can move the content and cut a row. The 2-row error cap made the list
+smallest exactly when the user needs to pick another source.
+**Decision:** with up to 8 favorites (Lofi Girl included), the rows go straight
+into the popover with no inner scroll, and the popover grows to fit. Above 8,
+a scroll area exactly 8 rows tall (`ROW_HEIGHT` 38), with automatic insets
+off, line scroll set to one row, and the selected favorite scrolled into view
+on a row boundary. The error state no longer changes the list size. Last, the
+row count is clamped to the visible height of the status item's screen (menu
+bar and Dock excluded, 40pt margin), in whole rows, never below 2
+(`list_visible_rows`). Row height, icons, badges (Playing / Paused / LIVE),
+selection and Manage Favorites… are unchanged.
+**Why 8:** the popover is about 330pt without the list, so 8 rows (304pt) give
+about 640-790pt in total. That fits a 13-inch laptop's visible height (about
+800pt or more) with room to spare, and most libraries here are under 8 anyway.
+The screen clamp covers smaller or scaled displays.
+**Extends:** 2026-10-25 "Native popover presentation and recorded-video
+seeking", which said "Long libraries scroll inside the panel". They still
+do, but only above 8, and only in whole rows.
+**Validation (ran):** suite 51 tests passed, 2 new: the row-count rules
+(including a small screen), and a real popover with 8 favorites (no scroll
+view, 8 rows at 38pt pitch), the error state (still 8 rows, popover taller),
+12 favorites (scroll area 8 x 38pt, document 12 x 38pt), and a 700pt screen
+(popover fits, scroll height a whole number of rows). Live: `./restart.sh`
+(app pid 63239), the real popover was opened through System Events and
+screenshotted. It showed all 4 of the user's favorites as full rows with no
+scroller. The error state and the over-8 case were rendered off-screen from the
+real `PlayerPopover` with a temporary library (the user's favorites were not
+changed). Both showed whole rows: 8 rows in the error state, and 8 rows plus a
+scroller, scrolled to the selected row, for 12. Not seen live: the error state
+and a list longer than 8 in the menu-bar popover itself, and a real small screen.

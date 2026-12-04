@@ -4,7 +4,7 @@ import objc
 from AppKit import (
     NSApplication, NSBezierPath, NSBox, NSBoxSeparator, NSButton, NSColor, NSFont, NSImage,
     NSImageView, NSMakeRect, NSMakeSize, NSMinYEdge, NSMomentaryChangeButton,
-    NSPopover, NSPopoverBehaviorTransient, NSScrollView, NSSlider,
+    NSPopover, NSPopoverBehaviorTransient, NSScreen, NSScrollView, NSSlider,
     NSSliderCell, NSTextField, NSTrackingArea, NSTrackingActiveInActiveApp,
     NSTrackingInVisibleRect, NSTrackingMouseEnteredAndExited, NSView,
     NSViewController, NSVisualEffectView, NSVisualEffectMaterialPopover,
@@ -17,6 +17,23 @@ from Foundation import NSObject, NSString
 from library import DEFAULT_SOURCE
 
 WIDTH = 356
+ROW_HEIGHT = 38           # favorite row pitch (37pt button + 1pt gap)
+MAX_UNSCROLLED_ROWS = 8   # up to this many favorites: full list, no scroll
+MAX_SCROLLED_ROWS = 8     # above it: a scroll area this many rows tall
+MIN_LIST_ROWS = 2         # never shrink the list below this on a tiny screen
+FOOTER_HEIGHT = 64        # divider to bottom: Manage Favorites + Quit row
+SCREEN_MARGIN = 40        # popover arrow and a gap below the menu bar
+
+
+def list_visible_rows(count, fixed_height, screen_height=None):
+    """Whole favorite rows to show: all of them up to MAX_UNSCROLLED_ROWS, else
+    MAX_SCROLLED_ROWS, then fewer only if the popover would not fit the screen.
+    `fixed_height` is the popover height without the list."""
+    rows = count if count <= MAX_UNSCROLLED_ROWS else MAX_SCROLLED_ROWS
+    if screen_height:
+        fit = int((screen_height - SCREEN_MARGIN - fixed_height) // ROW_HEIGHT)
+        rows = min(rows, max(MIN_LIST_ROWS, fit))
+    return max(0, min(rows, count))
 
 
 def accent():
@@ -187,6 +204,13 @@ class PlayerPopover:
     def close(self):
         self.popover.performClose_(None)
 
+    def screen_height(self):
+        """Visible height of the screen the status item is on (menu bar and
+        Dock excluded), or None before the app has a screen."""
+        window = self.status_button.window() if self.status_button is not None else None
+        screen = (window.screen() if window is not None else None) or NSScreen.mainScreen()
+        return screen.visibleFrame().size.height if screen is not None else None
+
     def row(self, parent, y, title, icon, callback, badge="", selected=False, enabled=True, width=324):
         button = RowButton.alloc().initWithFrame_(NSMakeRect(0 if parent is not self.content else 16, y, width, 37))
         button.setTitle_("")
@@ -351,21 +375,44 @@ class PlayerPopover:
         self.divider(y)
         self.content.addSubview_(label("Favorites", NSMakeRect(26, y + 17, 290, 17), 11, True, 0.2))
         y += 44
-        # Keep long libraries reachable without allowing the popover off-screen.
-        list_height = min(len(favorites), 4 if app.status != "error" else 2) * 38
-        scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(16, y, 324, list_height))
-        scroll.setDrawsBackground_(False)
-        scroll.setHasVerticalScroller_(len(favorites) * 38 > list_height)
-        document = FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, 324, len(favorites) * 38))
-        scroll.setDocumentView_(document)
+        # Full rows, no inner scroll, up to MAX_UNSCROLLED_ROWS favorites; the
+        # popover grows to fit. Only longer lists scroll, and the scroll area
+        # is a whole number of rows. Errors never shrink the list. Everything
+        # is clamped so the popover fits the visible screen (DECISIONS.md,
+        # 2026-12-04 "Favorites list shows whole rows").
+        count = len(favorites)
+        visible_rows = list_visible_rows(count, y + 13 + FOOTER_HEIGHT, self.screen_height())
+        list_height = visible_rows * ROW_HEIGHT
+        rows_parent = self.content
+        row_x = 16
+        selected_index = next((i for i, s in enumerate(favorites) if s["url"] == app.source["url"]), None)
+        if visible_rows < count:
+            scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(16, y, 324, list_height))
+            scroll.setDrawsBackground_(False)
+            scroll.setHasVerticalScroller_(True)
+            scroll.setAutohidesScrollers_(True)
+            # Automatic insets can shift the content and clip a row mid-text.
+            scroll.setAutomaticallyAdjustsContentInsets_(False)
+            scroll.setContentInsets_((0, 0, 0, 0))
+            scroll.setVerticalLineScroll_(ROW_HEIGHT)
+            document = FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, 324, count * ROW_HEIGHT))
+            scroll.setDocumentView_(document)
+            self.content.addSubview_(scroll)
+            rows_parent, row_x = document, 0
+        self.favorites_document = rows_parent if rows_parent is not self.content else None
         for index, source in enumerate(favorites):
-            selected = source["url"] == app.source["url"]
+            selected = index == selected_index
             default = index == 0
             badge = "Playing" if selected and app.status == "playing" else "Paused" if selected and app.status in ("paused", "sleep") else "LIVE" if default or (selected and live) else ""
             icon = "waveform" if selected and app.is_playing else "dot.radiowaves.left.and.right" if default else "music.note"
             name = "Lofi Girl" if default else source["title"]
-            self.row(document, index * 38, name, icon, lambda _, source=source: app._select_source(source), badge, selected)
-        self.content.addSubview_(scroll)
+            row_y = (y if rows_parent is self.content else 0) + index * ROW_HEIGHT
+            button = self.row(rows_parent, row_y, name, icon, lambda _, source=source: app._select_source(source), badge, selected)
+            button.setFrameOrigin_((row_x, row_y))
+        if self.favorites_document is not None and selected_index is not None and selected_index >= visible_rows:
+            # Show the current source, aligned to a whole row.
+            top = min(selected_index, count - visible_rows) * ROW_HEIGHT
+            self.favorites_document.scrollPoint_((0, top))
         y += list_height + 13
         self.divider(y)
         self.row(self.content, y + 12, "Manage Favorites…", "list.bullet", app._manage_favorites, width=265)

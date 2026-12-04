@@ -548,6 +548,60 @@ class NativeUITests(unittest.TestCase):
             finally:
                 app.player.close()
 
+    def test_favorite_row_count_rules(self):
+        from popover import list_visible_rows
+        self.assertEqual(list_visible_rows(4, 400), 4)
+        self.assertEqual(list_visible_rows(8, 400, 2000), 8)
+        self.assertEqual(list_visible_rows(12, 400, 2000), 8)
+        # Small screen: fewer whole rows, never below two.
+        self.assertEqual(list_visible_rows(8, 400, 600), 4)
+        self.assertEqual(list_visible_rows(8, 400, 300), 2)
+        self.assertEqual(list_visible_rows(1, 400, 300), 1)
+
+    def test_favorites_list_shows_whole_rows_and_error_does_not_shrink_it(self):
+        from lofi import LofiPlayer
+        from AppKit import NSScrollView
+        import popover
+        def favorites(n):
+            return [{"url": f"https://www.youtube.com/watch?v=aaaaaaaaa{i:02}", "title": f"Mix {i}"} for i in range(n)]
+        with tempfile.TemporaryDirectory() as directory, patch.object(LofiPlayer, "_setup_media_keys"), patch.object(LofiPlayer, "_make_audio_sessions", return_value=None), patch("lofi.Library", return_value=Library(Path(directory) / "favorites.json")), patch.object(popover.PlayerPopover, "screen_height", return_value=2000):
+            app = LofiPlayer()
+            try:
+                def layout():
+                    app.popover.signature = None
+                    app.popover.render()
+                    content = app.popover.content
+                    scrolls = [v for v in content.subviews() if isinstance(v, NSScrollView)]
+                    rows = [v for v in content.subviews() if v.accessibilityLabel() and v.accessibilityLabel().startswith(("Mix ", "Lofi Girl"))]
+                    return scrolls, rows, content.frame().size.height
+                # 7 favorites + Lofi Girl = 8: all rows, no scroll area.
+                app.library.save(favorites(7))
+                scrolls, rows, height = layout()
+                self.assertEqual(scrolls, [])
+                self.assertEqual(len(rows), 8)
+                self.assertEqual([r.frame().origin.y - rows[0].frame().origin.y for r in rows], [i * 38 for i in range(8)])
+                # Error state keeps every row; the popover only grows.
+                app._error_item.title = "The player stopped unexpectedly."
+                app.status = "error"
+                scrolls, rows, error_height = layout()
+                self.assertEqual((scrolls, len(rows)), ([], 8))
+                self.assertGreater(error_height, height)
+                # Above 8: a scroll area exactly 8 whole rows tall.
+                app.status = "stopped"
+                app.library.save(favorites(11))
+                scrolls, rows, _ = layout()
+                self.assertEqual(len(scrolls), 1)
+                self.assertEqual(scrolls[0].frame().size.height, 8 * 38)
+                self.assertEqual(scrolls[0].documentView().frame().size.height, 12 * 38)
+                self.assertEqual(len(scrolls[0].documentView().subviews()), 12)
+                # The popover is clamped to a small screen with whole rows.
+                with patch.object(popover.PlayerPopover, "screen_height", return_value=700):
+                    scrolls, _, small_height = layout()
+                    self.assertLessEqual(small_height, 700 - popover.SCREEN_MARGIN)
+                    self.assertEqual(scrolls[0].frame().size.height % 38, 0)
+            finally:
+                app.player.close()
+
     def test_rename_current_favorite(self):
         from lofi import LofiPlayer
         saved_url, other_url = "https://www.youtube.com/watch?v=jfKfPfyJRdk", "https://www.youtube.com/watch?v=CFGLoQIhmow"
