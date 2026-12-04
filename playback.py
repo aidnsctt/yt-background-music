@@ -36,6 +36,20 @@ RADIO_MAX_REDIRECTS = 5
 # detector (which also needs the cache to stop growing) cannot trip on it.
 RADIO_CACHE_SECS = 30
 RADIO_CACHE_PAUSE_WAIT = 5
+# Failures while the Mac sleeps, or this soon after it wakes, are the network
+# and audio device coming back, not a broken stream: they never count against
+# MAX_AUTO_RETRIES (DECISIONS.md, 2026-12-04).
+WAKE_GRACE_SECONDS = 30
+SLEEP_RETRY_BACKOFF_SECONDS = 3
+# Internal monitor results, mapped to words the user can read. The raw word
+# still goes to the log; only the popover/menu text changes.
+USER_MESSAGES = {
+    "died": "The player stopped unexpectedly.",
+    "startup timed out": "The stream took too long to start.",
+    "stalled: no data received": "The stream stopped sending audio.",
+    "stalled: playback is not advancing": "Playback got stuck and could not recover.",
+    "premature end of file": "The recording ended early and could not be resumed.",
+}
 PLAYLIST_TYPES = ("audio/x-mpegurl", "audio/mpegurl", "application/x-mpegurl",
                   "application/vnd.apple.mpegurl", "audio/x-scpls", "application/pls+xml",
                   "audio/scpls", "application/xspf+xml")
@@ -46,6 +60,12 @@ PLAYLIST_MESSAGE = "This is a playlist file (.m3u or .pls), not a stream. Open i
 
 def is_bot_challenge(message):
     return any(text in message.lower() for text in ("sign in to confirm", "not a bot", "use --cookies"))
+
+
+def user_message(message):
+    """Never show a bare internal result word such as "died" to the user."""
+    text = (message or "").strip()
+    return USER_MESSAGES.get(text, text or USER_MESSAGES["died"])
 
 
 def _header_text(value):
@@ -194,6 +214,9 @@ class Playback:
         self._seek_request = None
         self._condition = threading.Condition()
         self._closed = False
+        # System sleep state, set from the main thread (lofi.py).
+        self._asleep = False
+        self._woke_at = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -226,6 +249,28 @@ class Playback:
             self._closed = True
             self._condition.notify_all()
         self._thread.join(timeout=8)
+
+    def system_will_sleep(self):
+        with self._condition:
+            self._asleep = True
+            self._condition.notify_all()
+
+    def system_did_wake(self, now=None):
+        with self._condition:
+            self._asleep = False
+            self._woke_at = time.monotonic() if now is None else now
+            self._condition.notify_all()
+
+    def sleep_excused(self, now=None):
+        """True while asleep or within WAKE_GRACE_SECONDS after a wake."""
+        now = time.monotonic() if now is None else now
+        return self._asleep or (self._woke_at is not None and now - self._woke_at < WAKE_GRACE_SECONDS)
+
+    def _wait_for_wake(self, generation):
+        with self._condition:
+            while self._active(generation) and self._asleep:
+                self._condition.wait(timeout=5)
+        return self._active(generation)
 
     def _active(self, generation):
         return not self._closed and generation == self.generation
@@ -347,7 +392,7 @@ class Playback:
                     self._session(generation, resolved)
             except Exception as exc:
                 print(f"Playback failed: {exc}", file=sys.stderr, flush=True)
-                self._emit(generation, "error", message=str(exc))
+                self._emit(generation, "error", message=user_message(str(exc)))
             finally:
                 self._terminate(self.process)
                 self.process = None
@@ -357,7 +402,8 @@ class Playback:
                     pass
 
     def _session(self, generation, source):
-        position = 0
+        # A recorded mix stopped for sleep resumes where it was (lofi.py).
+        position = source.get("resume_position") or 0
         attempt = 0
         while attempt <= MAX_AUTO_RETRIES:
             if not self._active(generation):
@@ -386,6 +432,7 @@ class Playback:
                 reader.join(timeout=2)
                 proc.stderr.close()
                 self.process = None
+            exit_code = getattr(proc, "returncode", None)
             if not self._active(generation):
                 return
             if result == "finished":
@@ -393,13 +440,27 @@ class Playback:
                 return
             message = next((line for line in reversed(errors) if "error" in line.lower() or is_bot_challenge(line)), None)
             message = message or (errors[-1] if errors else result)
-            print(f"mpv exited ({result}), attempt {attempt + 1}/{MAX_AUTO_RETRIES + 1}: {message}", file=sys.stderr, flush=True)
             # Preserve long-running radio recovery: only consecutive failures
             # exhaust the budget. Merely surviving startup isn't proof of health.
+            # Reset before logging, so the attempt number in the log is the
+            # one this failure really used (it used to print the stale count).
+            note = ""
             if self._healthy_playback:
                 attempt = 0
+                note = " (after 60s+ of healthy playback, retry budget reset)"
+            excused = self.sleep_excused() and not is_bot_challenge(message)
+            if excused:
+                note += " (system asleep or just woke, not counted)"
+            print(f"mpv exited ({result}, exit code {exit_code}), attempt {attempt + 1}/{MAX_AUTO_RETRIES + 1}{note}: {message}", file=sys.stderr, flush=True)
+            if excused:
+                # The network and audio device come back a few seconds after
+                # wake. Wait for wake, then retry slowly without using the budget.
+                self._emit(generation, "reconnecting", message=message)
+                if not self._wait_for_wake(generation) or not self._wait(generation, SLEEP_RETRY_BACKOFF_SECONDS):
+                    return
+                continue
             if attempt == MAX_AUTO_RETRIES or is_bot_challenge(message):
-                raise RuntimeError(message)
+                raise RuntimeError(user_message(message))
             self._emit(generation, "reconnecting", message=message)
             if not self._wait(generation, RETRY_BACKOFF_SECONDS):
                 return

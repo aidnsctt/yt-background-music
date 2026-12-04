@@ -248,6 +248,80 @@ class PlaybackTests(unittest.TestCase):
             self.assertIn("--start=123.000", spawn.call_args_list[1].args[0])
         engine.close()
 
+    def test_internal_result_words_are_mapped_to_plain_text(self):
+        self.assertEqual(playback.user_message("died"), "The player stopped unexpectedly.")
+        self.assertEqual(playback.user_message(""), "The player stopped unexpectedly.")
+        self.assertEqual(playback.user_message("startup timed out"), "The stream took too long to start.")
+        # Real mpv/yt-dlp messages pass through unchanged.
+        self.assertEqual(playback.user_message("ERROR: Video unavailable"), "ERROR: Video unavailable")
+
+    def _dying_session(self, engine, results):
+        import io
+        class Process:
+            returncode = 2
+            def __init__(self):
+                self.stderr = io.BytesIO(b"")
+            def poll(self):
+                return 2
+        log = io.StringIO()
+        with patch("playback.subprocess.Popen", side_effect=lambda *a, **k: Process()) as spawn, \
+             patch.object(engine, "_monitor", side_effect=results), \
+             patch.object(engine, "_wait", return_value=True), patch("sys.stderr", log):
+            try:
+                engine._session(engine.generation, dict(DEFAULT_SOURCE, is_live=True))
+                error = None
+            except RuntimeError as exc:
+                error = exc
+        return error, len(spawn.call_args_list), log.getvalue()
+
+    def test_empty_stderr_death_shows_plain_text_and_logs_exit_code(self):
+        engine = playback.Playback(lambda *args: None)
+        try:
+            error, spawns, log = self._dying_session(engine, [("died", 0)] * 4)
+        finally:
+            engine.close()
+        self.assertEqual(str(error), "The player stopped unexpectedly.")
+        self.assertEqual(spawns, 4)
+        self.assertIn("mpv exited (died, exit code 2), attempt 4/4: died", log)
+
+    def test_failures_during_sleep_or_wake_grace_do_not_use_the_budget(self):
+        engine = playback.Playback(lambda *args: None)
+        try:
+            engine.system_did_wake()
+            error, spawns, log = self._dying_session(engine, [("died", 0)] * 6 + [("finished", 0)])
+            self.assertIsNone(error)
+            self.assertEqual(spawns, 7)
+            self.assertEqual(log.count("not counted"), 6)
+            self.assertNotIn("Falling back", log)
+            # Past the grace window, failures count again.
+            engine.system_did_wake(now=time.monotonic() - playback.WAKE_GRACE_SECONDS - 1)
+            self.assertFalse(engine.sleep_excused())
+            engine.system_will_sleep()
+            self.assertTrue(engine.sleep_excused())
+        finally:
+            engine.close()
+
+    def test_healthy_reset_is_logged_with_the_real_attempt(self):
+        engine = playback.Playback(lambda *args: None)
+        def monitor(*_):
+            engine._healthy_playback = True
+            return ("died", 0)
+        try:
+            with patch.object(engine, "_wait", side_effect=[True, False]):
+                import io
+                class Process:
+                    returncode = 1
+                    def __init__(self):
+                        self.stderr = io.BytesIO(b"")
+                    def poll(self):
+                        return 1
+                log = io.StringIO()
+                with patch("playback.subprocess.Popen", side_effect=lambda *a, **k: Process()), patch.object(engine, "_monitor", side_effect=monitor), patch("sys.stderr", log):
+                    engine._session(engine.generation, dict(DEFAULT_SOURCE, is_live=True))
+        finally:
+            engine.close()
+        self.assertIn("attempt 1/4 (after 60s+ of healthy playback, retry budget reset)", log.getvalue())
+
     def test_paused_clock_is_not_a_stall(self):
         engine = playback.Playback(lambda *args: None)
         engine.paused = True
@@ -417,6 +491,60 @@ class NativeUITests(unittest.TestCase):
                     self.assertEqual(app.play_pause_button.title, "▶  Resume")
                     app.toggle(None)
                     self.assertFalse(app.player.paused)
+            finally:
+                app.player.close()
+
+    def test_will_sleep_stops_playback_and_wake_does_not_resume(self):
+        from lofi import LofiPlayer
+        mix = {"url": "https://www.youtube.com/watch?v=CFGLoQIhmow", "title": "Mix", "is_live": False, "duration": 3600}
+        with tempfile.TemporaryDirectory() as directory, patch.object(LofiPlayer, "_setup_media_keys"), patch.object(LofiPlayer, "_make_audio_sessions", return_value=None), patch("lofi.Library", return_value=Library(Path(directory) / "favorites.json")):
+            app = LofiPlayer()
+            try:
+                with patch.object(app.player, "stop") as stop, patch.object(app.player, "play") as play, patch.object(app, "_log") as log:
+                    # Nothing playing: nothing to stop.
+                    app._on_will_sleep()
+                    stop.assert_not_called()
+                    self.assertEqual(app.status, "stopped")
+                    app._on_did_wake()
+
+                    app.source = dict(mix)
+                    app.status = "playing"
+                    app.position = 300
+                    app._refresh_ui()
+                    app._on_will_sleep()
+                    stop.assert_called_once()
+                    self.assertTrue(app.player._asleep)
+                    self.assertEqual(app.status, "sleep")
+                    self.assertFalse(app.is_playing)
+                    lines = [call.args[0] for call in log.call_args_list]
+                    self.assertTrue(any(line.startswith("playback: stopped for sleep (was playing, position 300s)") for line in lines))
+
+                    # Wake shows Resume, never an error, and plays nothing.
+                    app._on_did_wake()
+                    play.assert_not_called()
+                    self.assertFalse(app.player._asleep)
+                    self.assertTrue(app.player.sleep_excused())
+                    self.assertEqual(app.status, "sleep")
+                    self.assertEqual(app.play_pause_button.title, "▶  Resume")
+                    self.assertEqual(app._detail.title, "Recorded mix · Paused for sleep")
+                    self.assertTrue(app._error_item._menuitem.isHidden())
+                    texts = {view.stringValue() for view in app.popover.content.subviews() if hasattr(view, "stringValue")}
+                    self.assertIn("Paused for sleep", texts)
+                    self.assertNotIn("Playback unavailable", texts)
+
+                    # Resume continues the mix where it stopped.
+                    app.toggle(None)
+                    self.assertEqual(play.call_args.args[0]["resume_position"], 300)
+                    self.assertEqual(app.status, "loading")
+
+                    # A later normal play does not carry the old position.
+                    app._select_source(dict(mix))
+                    self.assertNotIn("resume_position", play.call_args.args[0])
+
+                    # A failure reaching the UI never shows the bare word.
+                    with patch.object(app, "_update_ui", side_effect=lambda fn: fn()):
+                        app._playback_event(app.player.generation, "error", {"message": playback.user_message("died")})
+                    self.assertEqual(app._error_item.title, "The player stopped unexpectedly.")
             finally:
                 app.player.close()
 

@@ -617,3 +617,76 @@ NX_SYSDEFINED key events posted at `kCGHIDEventTap`:
   `paused` → `playing`, no mpv.
 Not tested live: the real hardware key (only synthetic events), sleep/wake, a
 stalled main thread, the passive fallback, and pausing a recorded mix.
+
+## 2026-12-04 — Stop playback before the Mac sleeps; no hard error from sleep
+**The bug:** after the Mac slept, the popover showed the word "died" and a
+Retry button. `/tmp/lofi-player.log` held nine `mpv exited (died), attempt N/4:
+died` lines, then `Falling back to …@LofiGirl/live`, `Playback failed: died`,
+and right after that `media-keys: woke from sleep`. `pmset -g log` showed
+Maintenance Sleep / DarkWake cycles. So mpv died while the network and the
+audio device were gone, and the app used its whole retry budget during the
+short dark wakes.
+**Decision:**
+1. The app observes `NSWorkspaceWillSleepNotification`. If lofi is loading,
+   reconnecting, playing or paused, it stops mpv cleanly and sets a new status,
+   `sleep` ("Paused for sleep", button "Resume"). It is not an error. A recorded
+   mix keeps its position, and Resume continues from there
+   (`resume_position`, used only for that one play).
+2. On `NSWorkspaceDidWakeNotification` the app does **not** start audio. The
+   user may be in a meeting when the lid opens. Resume is one click.
+3. `Playback` knows the sleep state (`system_will_sleep` / `system_did_wake`).
+   An mpv failure while asleep, or within `WAKE_GRACE_SECONDS` (30s) after wake,
+   does not use the retry budget and never ends in an error. The worker waits
+   for wake, then retries every 3s. After the 30s grace, failures count as
+   before. A bot challenge is never excused.
+4. The popover and menu never show an internal result word. `user_message`
+   maps `died` to "The player stopped unexpectedly." (and `startup timed out`,
+   the two `stalled:` results and `premature end of file` to plain text). The
+   raw word still goes to the log.
+5. Logging, added only: `playback: stopped for sleep (was <status>[, position
+   Ns])`, `playback: woke from sleep — …`, `playback: resuming after sleep …`.
+   `mpv exited` lines now carry `exit code N` and say `(… not counted)` for
+   failures near sleep.
+**Why stop instead of keeping mpv alive:** a live stream cannot be resumed
+mid-point (2026-06-28 "Stop = full teardown"), and after sleep the HTTP
+connection is dead anyway. Keeping mpv only turns sleep into a later failure.
+Paused recorded mixes are included for the same reason: their connection also
+dies, and the saved position makes the stop free for the user.
+**Why a grace window and not only the will-sleep stop:** the stop covers the
+normal case. The grace covers the rest: a will-sleep that arrives too late,
+and a Resume pressed before Wi-Fi is back, which used to spend all four
+attempts in about 6 seconds and show an error.
+**The repeating "attempt 2/4" was a logging bug, not a counting bug.** When an
+mpv had played for 60s or more, `_session` reset `attempt` to 0 **after**
+printing the line, so the line showed the old count. The reset itself is
+right (2026-10-25: only consecutive failures exhaust the budget). It now resets
+first and says `(after 60s+ of healthy playback, retry budget reset)`.
+**Found, not changed:** mpv runs with `--no-terminal`, which silences all of
+its output. Checked: `mpv --no-config --no-terminal /nonexistent` writes 0 bytes
+and exits 2; without the flag it writes 151 bytes. So the captured stderr is
+always empty, every `mpv exited` message is the result word, and the bot
+challenge check on mpv stderr can never fire. The new exit code is the only
+signal from mpv. Changing the flags changes the stream invocation, so it is
+left for a separate change with its own check.
+**Validation (ran):** suite 49 tests passed, 5 new: message mapping; an empty
+stderr death shows "The player stopped unexpectedly." and logs `exit code 2`;
+six deaths inside the wake grace use no budget and no fallback; the healthy
+reset logs the real attempt; and, on a real `LofiPlayer`, will-sleep stops a
+playing mix (position kept), wake plays nothing and shows Resume and no error,
+Resume passes the position, and a later play does not.
+Live sleep handler (harness, not the menu-bar app): the agent cannot put the
+Mac to sleep, and the running app has no control IPC. A script ran a real
+`LofiPlayer` in a real AppKit run loop with its own mpv socket at volume 0,
+played the live default, and posted the real NSWorkspace notifications to its
+own workspace center. Will-sleep: status `sleep`, button "Resume", detail
+"Live radio · Paused for sleep", mpv 55176 exited at once. Did-wake: after 5s
+no mpv, no error, not resumed. Resume: new mpv playing. A SIGKILL of that mpv
+inside the grace logged `mpv exited (died, exit code -9), attempt 1/4 (system
+asleep or just woke, not counted): died` and a new mpv was playing 6s later.
+Real app soak: `./restart.sh` started app pid 53413. The user then played a
+recorded mix from the popover. Sampled every 30s from 10:29:09 to 10:35:10
+(6 min): mpv pid 54648 held, time-pos went from 25.8 to 386.5,
+`paused-for-cache` was never true, the log had 0 `mpv exited` lines, and the
+app pid did not change.
+**Not tested:** a real sleep, a real DarkWake, and the real network loss after
+wake. The notifications were posted by the harness, not by macOS.

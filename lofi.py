@@ -12,7 +12,7 @@ from AppKit import (
     NSSlider, NSView, NSTextField, NSFont, NSMakeRect, NSEvent, NSSystemDefined,
     NSWindow, NSBackingStoreBuffered, NSApplication,
     NSApplicationActivationPolicyRegular, NSApplicationActivationPolicyAccessory,
-    NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 )
 from Foundation import NSObject, NSURL, NSURLRequest, NSTimer, NSRunLoop, NSRunLoopCommonModes
 from PyObjCTools import AppHelper
@@ -160,6 +160,23 @@ class _MediaKeyPoller(NSObject):
         self._app._media_key_wake()
 
 
+class _SleepObserver(NSObject):
+    """NSWorkspace will-sleep / did-wake target for playback (not media keys)."""
+
+    def initWithApp_(self, app):
+        self = objc.super(_SleepObserver, self).init()
+        if self is None:
+            return None
+        self._app = app
+        return self
+
+    def willSleep_(self, _notification):
+        self._app._on_will_sleep()
+
+    def didWake_(self, _notification):
+        self._app._on_did_wake()
+
+
 class _AuthWindowDelegate(NSObject):
     def initWithApp_(self, app):
         self = objc.super(_AuthWindowDelegate, self).init()
@@ -243,6 +260,7 @@ class LofiPlayer(rumps.App):
         self._set_item_hidden(self._solve_item, True)
 
         self._build_volume_slider()
+        self._setup_sleep_observer()
         self._setup_media_keys()
         self._refresh_ui()
         self.popover = PlayerPopover(self)
@@ -389,6 +407,39 @@ class LofiPlayer(rumps.App):
             self._media_key_poller, b"didWake:", NSWorkspaceDidWakeNotification, None
         )
 
+    def _setup_sleep_observer(self):
+        """Stop playback cleanly before the Mac sleeps (DECISIONS.md, 2026-12-04).
+
+        Without this, mpv dies while the network and audio device are gone,
+        the retries run during dark wakes, and the user wakes to an error."""
+        self._sleep_observer = _SleepObserver.alloc().initWithApp_(self)
+        center = NSWorkspace.sharedWorkspace().notificationCenter()
+        center.addObserver_selector_name_object_(
+            self._sleep_observer, b"willSleep:", NSWorkspaceWillSleepNotification, None)
+        center.addObserver_selector_name_object_(
+            self._sleep_observer, b"didWake:", NSWorkspaceDidWakeNotification, None)
+
+    def _on_will_sleep(self):
+        self.player.system_will_sleep()
+        if self.status not in ("loading", "reconnecting", "playing", "paused"):
+            self._log(f"playback: system will sleep, nothing to stop (status {self.status})")
+            return
+        previous = self.status
+        self.player.stop()
+        self._save_pending = False
+        self.status = "sleep"
+        self._log(f"playback: stopped for sleep (was {previous}"
+                  + (f", position {self.position:.0f}s)" if self.source.get("is_live") is False else ")"))
+        self._log(self._media_keys.on_stopped())
+        self._refresh_ui()
+
+    def _on_did_wake(self):
+        self.player.system_did_wake()
+        if self.status == "sleep":
+            self._log("playback: woke from sleep — not resuming audio; press Resume to play")
+        else:
+            self._log(f"playback: woke from sleep (status {self.status})")
+
     def _media_key_tick(self):
         try:
             lines = self._media_keys.tick(time.monotonic(), self.is_playing)
@@ -529,12 +580,13 @@ class LofiPlayer(rumps.App):
         self._now_playing._menuitem.setToolTip_(title)
         kind = "Live radio" if live else "Recorded mix" if live is False else "YouTube audio"
         suffix = " · Channel fallback" if self._fallback else ""
-        self._detail.title = f"{kind} · {self.status.capitalize()}{suffix}"
+        status_text = "Paused for sleep" if self.status == "sleep" else self.status.capitalize()
+        self._detail.title = f"{kind} · {status_text}{suffix}"
         if busy or (live and self.is_playing):
             action = "⏹  Stop"
         elif self.is_playing:
             action = "⏸  Pause"
-        elif self.status == "paused":
+        elif self.status in ("paused", "sleep"):
             action = "▶  Resume"
         else:
             action = "▶  Play"
@@ -599,18 +651,26 @@ class LofiPlayer(rumps.App):
         self._save_pending = save
         self._play()
 
-    def _play(self):
+    def _play(self, position=0):
         self._clear_error_state()
         self._fallback = False
         self.status = "loading"
-        self.position = 0
+        self.position = position
         self._media_keys.on_play_started()
-        self.player.play(self.source)
+        source = {key: value for key, value in self.source.items() if key != "resume_position"}
+        if position:
+            source["resume_position"] = position
+        self.player.play(source)
         self._refresh_ui()
 
     def toggle(self, _):
         if self.status in ("loading", "reconnecting") or (self.source.get("is_live") and self.is_playing):
             self._stop()
+        elif self.status == "sleep":
+            # Stopped for sleep: a recorded mix resumes where it was.
+            position = self.position if self.source.get("is_live") is False else 0
+            self._log(f"playback: resuming after sleep (position {position:.0f}s)")
+            self._play(position)
         elif self.status in ("playing", "paused"):
             self.player.paused = self.status == "playing"
             self.status = "paused" if self.player.paused else "playing"

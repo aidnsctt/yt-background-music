@@ -258,6 +258,8 @@ class PlayerPopover:
         header = "Connecting" if app.status in ("loading", "reconnecting") else "Now playing" if app.is_playing else "Paused" if app.status == "paused" else "Ready to listen"
         if app.status == "error":
             header = "Playback unavailable"
+        elif app.status == "sleep":
+            header = "Paused for sleep"
         self.content.addSubview_(label(header, NSMakeRect(26, 21, 300, 17), 11, True))
         title = app.source.get("title") or "YouTube audio"
         if app.source["url"] == DEFAULT_SOURCE["url"]:
@@ -292,7 +294,7 @@ class PlayerPopover:
             self.seek_slider.setToolTip_("Drag to seek · release to play from this point")
             self.content.addSubview_(self.seek_slider)
             shift += 30
-        action = "Stop" if busy or (live and app.is_playing) else "Pause" if app.is_playing else "Resume" if app.status == "paused" else "Play"
+        action = "Stop" if busy or (live and app.is_playing) else "Pause" if app.is_playing else "Resume" if app.status in ("paused", "sleep") else "Play"
         icon = {"Stop":"stop", "Pause":"pause", "Resume":"play", "Play":"play"}[action]
         self.row(self.content, 127 + shift, action, icon, app.toggle, width=190 if live is False else 240)
         if live is False and not busy:
@@ -359,7 +361,7 @@ class PlayerPopover:
         for index, source in enumerate(favorites):
             selected = source["url"] == app.source["url"]
             default = index == 0
-            badge = "Playing" if selected and app.status == "playing" else "Paused" if selected and app.status == "paused" else "LIVE" if default or (selected and live) else ""
+            badge = "Playing" if selected and app.status == "playing" else "Paused" if selected and app.status in ("paused", "sleep") else "LIVE" if default or (selected and live) else ""
             icon = "waveform" if selected and app.is_playing else "dot.radiowaves.left.and.right" if default else "music.note"
             name = "Lofi Girl" if default else source["title"]
             self.row(document, index * 38, name, icon, lambda _, source=source: app._select_source(source), badge, selected)
